@@ -57,7 +57,7 @@ fn proposer_height_and_timestamp_are_derived_from_parent_anchor() {
         }
     );
     assert_eq!(
-        parent.next_for_proposal(200_000).unwrap(),
+        parent.next_for_proposal(190_000).unwrap(),
         ChainAnchorV2 {
             height: 10,
             timestamp_ms: 160_000,
@@ -152,32 +152,63 @@ fn live_validation_refuses_a_proposal_held_behind_the_clock() {
 }
 
 #[test]
-fn a_chain_catching_up_after_a_stall_is_on_time_at_one_full_step() {
-    // Stalled for an hour: an honest proposer can only advance sixty seconds a block.
+fn live_window_is_inclusive_and_a_full_step_is_not_a_stall_exception() {
     let parent = ChainAnchorV2 {
         height: 40,
         timestamp_ms: 1_000_000,
     };
-    let now = 1_000_000 + 3_600_000;
-    let proposal = parent.next_for_proposal(now).unwrap();
-    assert_eq!(proposal.timestamp_ms, 1_060_000);
+    let full = block(41, 1_060_000);
+    for now in [1_055_000, 1_090_000] {
+        assert_eq!(validate_block_header_v2(&full, parent, Some(now)), Ok(()));
+    }
+    assert!(matches!(
+        validate_block_header_v2(&full, parent, Some(1_054_999)),
+        Err(BlockHeaderV2Error::FutureTimestamp { .. })
+    ));
+    let stale = BlockHeaderV2Error::PastTimestamp {
+        timestamp_ms: 1_060_000,
+        minimum_timestamp_ms: 1_060_001,
+        local_wall_clock_ms: 1_090_001,
+    };
     assert_eq!(
-        validate_block_header_v2(&block(41, proposal.timestamp_ms), parent, Some(now)),
-        Ok(()),
-        "the full step is always accepted, or a stalled chain could never resume"
+        parent.next_for_proposal(1_090_000).unwrap().timestamp_ms,
+        full.timestamp_ms
+    );
+    assert_eq!(parent.next_for_proposal(1_090_001), Err(stale));
+    assert_eq!(
+        ChainAnchorV2 {
+            height: 0,
+            ..parent
+        }
+        .next_for_proposal(1_090_001),
+        Err(stale)
     );
     assert!(matches!(
-        validate_block_header_v2(&block(41, 1_059_999), parent, Some(now)),
-        Err(BlockHeaderV2Error::PastTimestamp { .. })
+        validate_block_header_v2(&block(41, 1_060_001), parent, Some(1_060_001)),
+        Err(BlockHeaderV2Error::TimestampStepTooLarge { .. })
     ));
+    assert_eq!(
+        validate_block_header_v2(&full, parent, Some(1_090_001)),
+        Err(stale)
+    );
+    assert_eq!(validate_block_header_v2(&full, parent, None), Ok(()));
+    assert_eq!(
+        validate_block_header_v2(
+            &block(41, parent.timestamp_ms),
+            parent,
+            Some(parent.timestamp_ms)
+        ),
+        Err(BlockHeaderV2Error::TimestampNotMonotonic {
+            parent_timestamp_ms: parent.timestamp_ms,
+            timestamp_ms: parent.timestamp_ms
+        })
+    );
 }
 
 #[test]
 fn an_honest_proposal_always_passes_the_honest_voters_bounds() {
     for parent_ts in [1_000_000u64, 2_000_000] {
-        for lag in [
-            0u64, 1, 500, 29_999, 30_000, 59_999, 60_000, 60_001, 3_600_000,
-        ] {
+        for lag in [0u64, 1, 500, 29_999, 30_000, 59_999, 60_000, 60_001, 90_000] {
             let parent = ChainAnchorV2 {
                 height: 7,
                 timestamp_ms: parent_ts,

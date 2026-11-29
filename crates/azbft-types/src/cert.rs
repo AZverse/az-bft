@@ -79,8 +79,55 @@ pub struct QuorumCert {
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
 pub struct TimeoutCert {
     pub round: Round,
-    pub agg: AggSig,
+    pub agg: TimeoutProof,
     pub high_qc: QuorumCert,
+}
+
+/// The first two tags preserve the previous TC encodings byte-for-byte.
+/// The third tag is valid only as a timeout proof, never as a QC signature.
+#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+pub enum TimeoutProof {
+    Secp(Vec<(NodeId, Vec<u8>)>),
+    LegacyBls(BlsAgg),
+    Statements {
+        aggregate: BlsAgg,
+        reports: Vec<TimeoutQcRef>,
+    },
+}
+
+impl From<AggSig> for TimeoutProof {
+    fn from(value: AggSig) -> Self {
+        match value {
+            AggSig::Secp(votes) => Self::Secp(votes),
+            AggSig::Bls(aggregate) => Self::LegacyBls(aggregate),
+        }
+    }
+}
+
+impl TimeoutProof {
+    pub fn legacy_aggregate(&self) -> Option<AggSig> {
+        match self {
+            Self::Secp(votes) => Some(AggSig::Secp(votes.clone())),
+            Self::LegacyBls(aggregate) => Some(AggSig::Bls(aggregate.clone())),
+            Self::Statements { .. } => None,
+        }
+    }
+}
+
+/// Identity of a certificate, not of a particular (noncanonical) signing subset.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, BorshSerialize, BorshDeserialize)]
+pub struct TimeoutQcRef {
+    pub round: Round,
+    pub block_id: Hash,
+}
+
+impl From<&QuorumCert> for TimeoutQcRef {
+    fn from(qc: &QuorumCert) -> Self {
+        Self {
+            round: qc.round,
+            block_id: qc.block_id,
+        }
+    }
 }
 
 impl QuorumCert {
@@ -98,6 +145,40 @@ impl QuorumCert {
 mod tests {
     use super::*;
     use borsh::{from_slice, to_vec};
+
+    #[test]
+    fn timeout_proof_preserves_legacy_wire_tags_and_separates_new_evidence() {
+        let compact = BlsAgg {
+            agg_sig: [1; 96],
+            signers: vec![NodeId([2; 20])],
+        };
+        for old in [
+            AggSig::Secp(vec![(NodeId([3; 20]), vec![4; 64])]),
+            AggSig::Bls(compact.clone()),
+        ] {
+            let previous = (Round(5), old.clone(), QuorumCert::genesis());
+            let tc = TimeoutCert {
+                round: Round(5),
+                agg: old.into(),
+                high_qc: QuorumCert::genesis(),
+            };
+            assert_eq!(to_vec(&previous).unwrap(), to_vec(&tc).unwrap());
+            assert_eq!(
+                from_slice::<TimeoutCert>(&to_vec(&previous).unwrap()).unwrap(),
+                tc
+            );
+        }
+        let latest = TimeoutProof::Statements {
+            aggregate: compact,
+            reports: vec![(&QuorumCert::genesis()).into()],
+        };
+        let bytes = to_vec(&latest).unwrap();
+        assert_eq!(bytes[0], 2);
+        assert!(
+            from_slice::<AggSig>(&bytes).is_err(),
+            "a timeout proof is not a QC"
+        );
+    }
 
     #[test]
     fn default_is_empty_secp() {

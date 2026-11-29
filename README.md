@@ -26,6 +26,20 @@ The public package has no production networking stack, execution client, operato
 - `azbft-verifier`: offline transcript and commit-certificate verification.
 - `azbft-cli`: local devnet, verify, and inspect commands.
 
+## Live and historical block time
+
+Live proposal time must be within the voter's inclusive window
+`[now - 30s, now + 5s]`, strictly newer than the parent, and at most
+60 seconds ahead of that parent. Certified history and durable replay use
+the parent rules, not the replaying host's clock.
+
+If the last signed anchor (including height zero) is more than 90 seconds
+behind the voter, no new timestamp can satisfy both rules. A full 60-second
+step is not an exception. Restoring certified blocks can advance a lagging
+node, but does not restart a network whose latest certified tip is itself
+stale. Coordinate a timely approved genesis; recovery of a network-wide
+stall requires a separately approved rule, not a locally substituted anchor.
+
 ## Quick start
 
 The workspace requires Rust 1.93 or later.

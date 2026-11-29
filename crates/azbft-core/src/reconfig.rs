@@ -83,7 +83,7 @@ pub fn verify_checkpoint(
         }
         // Every adopted BLS key must carry a proof of possession. Secp-only
         // validator sets require no BLS proof.
-        if !azbft_crypto::aggregator::verify_vset_pops(ecc.next_set()) {
+        if !azbft_crypto::aggregator::verify_vset_transition(&cur_vset, ecc.next_set()) {
             return false;
         }
         signer_vset = cur_vset.clone();

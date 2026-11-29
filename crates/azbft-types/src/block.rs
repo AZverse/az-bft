@@ -6,9 +6,7 @@ use borsh::{BorshDeserialize, BorshSerialize};
 pub const BLOCK_HEADER_VERSION_V2: u16 = 2;
 pub const MAX_BLOCK_TIME_STEP_MS: u64 = 60_000;
 pub const MAX_FUTURE_DRIFT_MS: u64 = 5_000;
-/// genesis-readiness W6 (D-GR6, executor #223 item 35): how far behind the voter's clock a proposal may be. A
-/// leader cannot hold block time back; a chain catching up after a stall still advances at the full
-/// `MAX_BLOCK_TIME_STEP_MS` a block, so a proposal at its parent plus that step is always on time.
+/// Absolute lower time bound for live proposals, not for replay of certified history.
 pub const MAX_PAST_DRIFT_MS: u64 = 30_000;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
@@ -51,13 +49,9 @@ pub enum BlockHeaderV2Error {
     },
 }
 
-/// The earliest timestamp a voter at `local_wall_clock_ms` accepts after `parent`: no more than
-/// `MAX_PAST_DRIFT_MS` behind its clock, unless the chain is catching up, in which case the parent plus one full
-/// step is enough (an honest proposer cannot go further).
-pub fn minimum_live_timestamp_ms(parent: ChainAnchorV2, local_wall_clock_ms: u64) -> u64 {
-    local_wall_clock_ms
-        .saturating_sub(MAX_PAST_DRIFT_MS)
-        .min(parent.timestamp_ms.saturating_add(MAX_BLOCK_TIME_STEP_MS))
+/// Earliest live timestamp. A stale parent cannot relax the wall-clock bound.
+pub fn minimum_live_timestamp_ms(_parent: ChainAnchorV2, local_wall_clock_ms: u64) -> u64 {
+    local_wall_clock_ms.saturating_sub(MAX_PAST_DRIFT_MS)
 }
 
 impl ChainAnchorV2 {
@@ -82,6 +76,14 @@ impl ChainAnchorV2 {
         if timestamp_ms > local_wall_clock_ms.saturating_add(MAX_FUTURE_DRIFT_MS) {
             return Err(BlockHeaderV2Error::ClockBehind {
                 proposed_timestamp_ms: timestamp_ms,
+                local_wall_clock_ms,
+            });
+        }
+        let minimum_timestamp_ms = minimum_live_timestamp_ms(self, local_wall_clock_ms);
+        if timestamp_ms < minimum_timestamp_ms {
+            return Err(BlockHeaderV2Error::PastTimestamp {
+                timestamp_ms,
+                minimum_timestamp_ms,
                 local_wall_clock_ms,
             });
         }

@@ -13,6 +13,8 @@ pub enum Domain {
     /// Reserved host liveness domain with stable tag 8.
     #[cfg(feature = "host-extensions")]
     PingPong,
+    /// A timeout attesting to a signer's specific QC and tip, not the legacy round-only timeout.
+    TimeoutStatement,
 }
 
 impl Domain {
@@ -29,6 +31,7 @@ impl Domain {
             Domain::NameRecord => 7,
             #[cfg(feature = "host-extensions")]
             Domain::PingPong => 8,
+            Domain::TimeoutStatement => 9,
         }
     }
 }
@@ -56,6 +59,7 @@ mod host_extension_tests {
             Domain::Handshake,
             Domain::Reconfig,
             Domain::AppHash,
+            Domain::TimeoutStatement,
         ];
         for domain in existing {
             assert_ne!(domain.tag(), 7);

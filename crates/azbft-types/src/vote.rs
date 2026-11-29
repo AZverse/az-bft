@@ -41,6 +41,20 @@ pub struct Timeout {
     pub sender: NodeId,
 }
 
+/// The BLS TimeoutStatement preimage for certified-QC reports. The genesis
+/// and active roster separate networks and membership epochs; the reporter and
+/// precise QC identity make different observations non-interchangeable.
+pub fn timeout_statement_digest(
+    genesis: Hash,
+    set: Hash,
+    epoch: u64,
+    round: Round,
+    signer: NodeId,
+    qc: crate::cert::TimeoutQcRef,
+) -> Hash {
+    blake3_id(&(genesis, set, epoch, round, signer, qc))
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
 pub struct Proposal {
     pub block: Block,

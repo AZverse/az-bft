@@ -245,6 +245,29 @@ pub fn fast_aggregate_verify(
         == BLST_ERROR::BLST_SUCCESS
 }
 
+/// Verify a BLS aggregate when each signer may have signed a different message.
+/// The caller must use a set whose public keys passed proof-of-possession checks.
+pub(crate) fn aggregate_verify_messages(
+    domain: Domain,
+    messages: &[azbft_types::Hash],
+    agg_sig: &BlsSignature,
+    pks: &[BlsPublicKey],
+) -> bool {
+    if messages.is_empty() || messages.len() != pks.len() {
+        return false;
+    }
+    if messages.iter().all(|msg| *msg == messages[0]) {
+        return fast_aggregate_verify(domain, &messages[0].0, agg_sig, pks);
+    }
+    let hashed: Vec<_> = messages.iter().map(|msg| digest(domain, &msg.0)).collect();
+    let message_refs: Vec<&[u8]> = hashed.iter().map(|msg| msg.as_slice()).collect();
+    let public_keys: Vec<_> = pks.iter().map(|pk| &pk.0).collect();
+    agg_sig
+        .0
+        .aggregate_verify(true, &message_refs, DST, &public_keys, true)
+        == BLST_ERROR::BLST_SUCCESS
+}
+
 /// Verify a proof-of-possession produced by [`BlsSecretKey::prove_possession`].
 ///
 /// Returns `true` iff `pop` is a valid signature of `pk`'s own compressed bytes

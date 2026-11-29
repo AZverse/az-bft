@@ -107,6 +107,43 @@ fn live_proposal_future_drift_is_rejected_before_tree_insertion() {
 }
 
 #[test]
+fn live_vote_refuses_stale_full_step_but_certified_sync_retains_its_header() {
+    let anchor = ChainAnchorV2 {
+        height: 9,
+        timestamp_ms: 100_000,
+    };
+    let (_, mut leader) = setup(2, anchor);
+    // Honest, correctly signed block with the largest legal parent step.
+    let proposal = proposal_from(payload_ready(&mut leader, vec![9], 160_000));
+    let block = proposal.inner.block.clone();
+    assert_eq!(block.timestamp_ms, 160_000);
+    let id = block.id();
+    let (_, mut on_time) = setup(2, anchor);
+    assert!(on_time
+        .handle(Event::Proposal(proposal.clone()), 190_000)
+        .iter()
+        .any(|command| matches!(command, Command::Send(_, ConsensusMessage::Vote(_)))));
+    let (_, mut receiver) = setup(2, anchor);
+    let commands = receiver.handle(Event::Proposal(proposal), 190_001);
+    assert!(
+        commands.is_empty(),
+        "one ms too stale must not sign or vote"
+    );
+    assert!(!receiver.contains_block(&id));
+    receiver.handle(
+        Event::SyncApply {
+            blocks: vec![block],
+            commit_qc: QuorumCert::genesis(),
+        },
+        u64::MAX,
+    );
+    assert!(
+        receiver.contains_block(&id),
+        "certified-history validation is independent of replay time"
+    );
+}
+
+#[test]
 fn sync_replay_rejects_a_non_contiguous_height_without_partial_insertion() {
     let anchor = ChainAnchorV2 {
         height: 20,
