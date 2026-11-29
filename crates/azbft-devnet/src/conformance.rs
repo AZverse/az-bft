@@ -152,16 +152,16 @@ pub fn build_fixture_set() -> Result<Vec<FixtureArtifact>, FixtureError> {
     let tc_digest = timeout_digest(0, tc_round);
     let valid_tc = TimeoutCert {
         round: tc_round,
-        agg: aggregate(&keypairs, 3, Domain::Timeout, &tc_digest.0),
+        agg: aggregate(&keypairs, 3, Domain::Timeout, &tc_digest.0).into(),
         high_qc: valid_qc.clone(),
     };
     let invalid_tc = TimeoutCert {
         round: tc_round,
-        agg: aggregate(&keypairs, 2, Domain::Timeout, &tc_digest.0),
+        agg: aggregate(&keypairs, 2, Domain::Timeout, &tc_digest.0).into(),
         high_qc: valid_qc.clone(),
     };
     if verify_agg(
-        &valid_tc.agg,
+        &valid_tc.agg.legacy_aggregate().expect("legacy fixture"),
         &timeout_digest(0, valid_tc.round),
         Domain::Timeout,
         &validator_set,
@@ -171,7 +171,7 @@ pub fn build_fixture_set() -> Result<Vec<FixtureArtifact>, FixtureError> {
         return Err(FixtureError::Invariant("valid TC did not verify"));
     }
     if verify_agg(
-        &invalid_tc.agg,
+        &invalid_tc.agg.legacy_aggregate().expect("legacy fixture"),
         &timeout_digest(0, invalid_tc.round),
         Domain::Timeout,
         &validator_set,

@@ -15,6 +15,31 @@ use azbft_safety::SafetyRules;
 use azbft_types::{Reconfig, *};
 use std::collections::{BTreeMap, BTreeSet};
 
+/// Opaque, non-cloneable effect of the same validation and lock path as
+/// an ordinary vote. No public constructor, signature, setter, or decoder.
+pub struct PlannedBlsVote {
+    pub(crate) vote: Vote,
+    pub(crate) author: NodeId,
+    pub(crate) next: NodeId,
+    pub(crate) context: crate::endorsement::EndorsementContext,
+    pub(crate) parent_round: Round,
+}
+
+impl PlannedBlsVote {
+    pub fn vote(&self) -> &Vote {
+        &self.vote
+    }
+    pub fn context(&self) -> crate::endorsement::EndorsementContext {
+        self.context
+    }
+    pub fn parent_round(&self) -> Round {
+        self.parent_round
+    }
+    pub fn collectors(&self) -> (NodeId, NodeId) {
+        (self.author, self.next)
+    }
+}
+
 /// Private-key signing is injected so the core stays free of key material and
 /// stays deterministic. Implementations must return a signature that is a pure
 /// function of `(key, domain, msg)` — no randomized nonces that vary per call
@@ -35,14 +60,19 @@ pub trait Signer: Send {
     fn sign_bls_vote(&self, _msg: &[u8]) -> Vec<u8> {
         Vec::new()
     }
+    /// Sign one canonical timeout statement under its own BLS domain. The
+    /// default cannot produce a signature, including on a passive follower.
+    fn sign_bls_timeout(&self, _msg: &[u8]) -> Vec<u8> {
+        Vec::new()
+    }
 }
 
 /// QC forming scheme selected once when a core is constructed.
 ///
 /// Verification does not read this setting. It dispatches on each certificate's
 /// own `AggSig` variant, so historical certificates remain verifiable.
-/// Timeout votes and TCs always use secp256k1 and are independent of this
-/// setting.
+/// Legacy timeouts use secp256k1 independently of this setting. An authenticated
+/// Genesis Latest context explicitly enables per-reporter BLS statements.
 ///
 /// `AggScheme::default()` is `Bls` for callers that explicitly default a
 /// configuration. Compatibility constructors form secp256k1 QCs; callers that
@@ -63,6 +93,8 @@ type TimeoutSet = Vec<(NodeId, Vec<u8>, QuorumCert)>;
 
 /// The replicated-state-machine core. One per validator.
 pub struct ConsensusCore {
+    pub(crate) plan_bls_votes: bool,
+    pub(crate) planned_vote: Option<PlannedBlsVote>,
     /// This node's identity.
     pub(crate) me: NodeId,
     /// The epoch this node currently operates in. Stamped onto every
@@ -82,6 +114,9 @@ pub struct ConsensusCore {
     pub(crate) high_qc: QuorumCert,
     /// Highest TC formed/seen — lets the next leader justify a round jump.
     pub(crate) high_tc: Option<TimeoutCert>,
+    /// Genesis and the exact active set hash, bound into every latest timeout.
+    pub(crate) timeout_context: Option<(Hash, Hash)>,
+    pub(crate) endorsements: Option<crate::endorsement::EndorsementWindow>,
     /// The two safety rules (vote monotonicity + lock / commit).
     pub(crate) safety: SafetyRules,
     /// All blocks we've seen, plus commit bookkeeping.
@@ -177,6 +212,54 @@ pub struct ConsensusCore {
 }
 
 impl ConsensusCore {
+    pub fn enable_bls_timeout_statements(&mut self, genesis: Hash) {
+        assert_eq!(
+            self.agg_scheme,
+            AggScheme::Bls,
+            "latest timeouts require BLS"
+        );
+        let context = Some((genesis, azbft_types::validator_set_hash(&self.vset)));
+        if self.timeout_context != context {
+            self.endorsements = None;
+        }
+        self.timeout_context = context;
+    }
+
+    pub(crate) fn endorsement_context(&self) -> Option<crate::endorsement::EndorsementContext> {
+        self.timeout_context
+            .map(|(genesis, roster)| crate::endorsement::EndorsementContext {
+                genesis,
+                roster,
+                voter: self.me,
+            })
+    }
+
+    /// Reattach advisory evidence only to the exact already-restored safety
+    /// fence and signing context. Never change watermarks based on this data.
+    pub fn restore_endorsements(&mut self, snapshot: &SafetySnapshot) {
+        self.endorsements = snapshot
+            .endorsements
+            .as_ref()
+            .filter(|w| {
+                snapshot.epoch == self.epoch
+                    && snapshot.last_voted_round == self.safety.last_voted_round
+                    && snapshot.preferred_round == self.safety.preferred_round
+                    && Some(w.context()) == self.endorsement_context()
+                    && w.records()
+                        .last()
+                        .is_some_and(|(r, _)| *r <= snapshot.last_voted_round)
+            })
+            .cloned();
+    }
+
+    /// A positive is a local commitment for this exact epoch and signing
+    /// view, not proof of delivery, certification or absence of another vote.
+    pub fn local_vote_at(&self, epoch: u64, view: Round) -> crate::endorsement::VoteKnowledge {
+        self.endorsements
+            .as_ref()
+            .filter(|_| epoch == self.epoch)
+            .map_or(crate::endorsement::VoteKnowledge::Unknown, |w| w.at(view))
+    }
     /// Build a core with an injected signer. Starts in round 1 with the
     /// genesis QC as `high_qc`. Call [`ConsensusCore::start`] to actually
     /// enter round 1 (request a payload if leader, arm the timer).
@@ -271,11 +354,15 @@ impl ConsensusCore {
             .unwrap_or_default();
         Self {
             me,
+            plan_bls_votes: false,
+            planned_vote: None,
             epoch,
             vset,
             round: Round(1),
             high_qc: QuorumCert::genesis(),
             high_tc: None,
+            timeout_context: None,
+            endorsements: None,
             safety,
             tree: BlockTree::new(),
             chain_anchor: ChainAnchorV2::default(),
@@ -367,15 +454,14 @@ impl ConsensusCore {
     }
 
     /// Take a snapshot of the safety-critical state for durable persistence.
-    /// Reads only the public watermark fields of [`SafetyRules`]; `azbft-safety`
-    /// logic is untouched. Used by the `handle()` wrapper to detect a change
-    /// (and prepend [`Command::Persist`](crate::command::Command::Persist)) and
-    /// by the driver to serialize what to fsync.
+    /// Combines the safety-rule watermarks with any retained positive signing
+    /// commitments, so the driver can fsync them before dependent output.
     pub(crate) fn safety_snapshot(&self) -> SafetySnapshot {
         SafetySnapshot {
             epoch: self.epoch,
             last_voted_round: self.safety.last_voted_round,
             preferred_round: self.safety.preferred_round,
+            endorsements: self.endorsements.clone(),
         }
     }
 
@@ -399,6 +485,51 @@ impl ConsensusCore {
     /// This node's id.
     pub fn me(&self) -> NodeId {
         self.me
+    }
+
+    /// Irreversibly turn this core into a vote planner. The host must own a
+    /// separate vote authority; no raw BLS vote signature leaves this core.
+    pub fn enable_confirmed_vote_planning(&mut self) -> bool {
+        if self.agg_scheme != AggScheme::Bls
+            || self.timeout_context.is_none()
+            || !self.vset.contains(&self.me)
+        {
+            return false;
+        }
+        self.plan_bls_votes = true;
+        true
+    }
+
+    pub fn take_planned_bls_vote(&mut self) -> Option<PlannedBlsVote> {
+        self.planned_vote.take()
+    }
+
+    /// Current trusted signing scope and watermarks; never inferred from an
+    /// absent reservation or a caller's replacement snapshot.
+    pub fn confirmed_owner_fence(
+        &self,
+    ) -> Option<(crate::endorsement::EndorsementContext, u64, Round, Round)> {
+        if !self.plan_bls_votes {
+            return None;
+        }
+        Some((
+            self.endorsement_context()?,
+            self.epoch,
+            self.safety.last_voted_round,
+            self.safety.preferred_round,
+        ))
+    }
+
+    /// A queued vote is not permission to sign after a later view, timeout or lock.
+    pub fn planned_vote_still_current(&self, plan: &PlannedBlsVote) -> bool {
+        self.plan_bls_votes
+            && !self.stuck_in_round
+            && self.epoch == plan.vote.epoch
+            && self.me == plan.vote.voter
+            && self.round == plan.vote.round
+            && self.safety.last_voted_round == plan.vote.round
+            && self.safety.preferred_round <= plan.parent_round
+            && self.endorsement_context() == Some(plan.context)
     }
 
     /// Insert a block straight into the tree (test hook so a collector node

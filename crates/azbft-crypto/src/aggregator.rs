@@ -12,7 +12,8 @@
 //! admitted.
 
 use crate::bls::{
-    aggregate_signatures, fast_aggregate_verify, pop_verify, BlsPublicKey, BlsSignature,
+    aggregate_signatures, aggregate_verify_messages, fast_aggregate_verify, pop_verify,
+    BlsPublicKey, BlsSignature,
 };
 use crate::domain::Domain;
 use crate::keypair::verify;
@@ -21,6 +22,7 @@ use azbft_types::{
     ids::{Hash, NodeId},
     ValidatorSet,
 };
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, thiserror::Error)]
 pub enum AggError {
@@ -32,6 +34,8 @@ pub enum AggError {
     BadSig(NodeId),
     #[error("duplicate signer {0:?}")]
     Duplicate(NodeId),
+    #[error("reused BLS public key at signer {0:?}")]
+    DuplicateBlsKey(NodeId),
     /// The aggregate's bytes did not decode as a valid group element, or the
     /// certificate variant did not match the verifier called.
     #[error("malformed aggregate")]
@@ -197,6 +201,60 @@ impl VoteAggregator for BlsMultiSig {
     }
 }
 
+/// Verify a quorum aggregate over the individual timeout statement digests.
+///
+/// The digests must be derived from the certificate's signed claims, paired
+/// one-to-one with the sorted aggregate signers. The caller must check those
+/// claims' chain, epoch, round, validator set and certificate identities,
+/// and admit only proof-of-possession-verified validator sets.
+pub fn verify_timeout_statements(
+    agg: &BlsAgg,
+    statements: &[(NodeId, Hash)],
+    vset: &ValidatorSet,
+) -> Result<(), AggError> {
+    if statements.is_empty()
+        || statements.len() != agg.signers.len()
+        || statements.len() > vset.members().len()
+    {
+        return Err(AggError::Malformed);
+    }
+    let mut public_keys = Vec::with_capacity(statements.len());
+    let mut distinct_keys = BTreeSet::new();
+    let mut digests = Vec::with_capacity(statements.len());
+    let mut power = 0_u64;
+    let mut prev = None;
+    for ((signer, message), expected) in statements.iter().zip(&agg.signers) {
+        if signer != expected {
+            return Err(AggError::Malformed);
+        }
+        if prev.is_some_and(|id| id >= *signer) {
+            return Err(AggError::Duplicate(*signer));
+        }
+        prev = Some(*signer);
+        let public_key = vset
+            .bls_pubkey_of(signer)
+            .and_then(BlsPublicKey::from_bytes)
+            .ok_or(AggError::UnknownSigner(*signer))?;
+        if !distinct_keys.insert(public_key.to_bytes()) {
+            return Err(AggError::DuplicateBlsKey(*signer));
+        }
+        power += vset
+            .stake_of(signer)
+            .ok_or(AggError::UnknownSigner(*signer))?;
+        public_keys.push(public_key);
+        digests.push(*message);
+    }
+    let need = vset.quorum();
+    if power < need {
+        return Err(AggError::BelowQuorum { got: power, need });
+    }
+    let signature = BlsSignature::from_bytes(&agg.agg_sig).ok_or(AggError::Malformed)?;
+    if !aggregate_verify_messages(Domain::TimeoutStatement, &digests, &signature, &public_keys) {
+        return Err(AggError::BadSig(statements[0].0));
+    }
+    Ok(())
+}
+
 /// Verify an aggregate by dispatching on the certificate's **own** variant.
 ///
 /// This is the single verification entry point used by every consensus
@@ -222,7 +280,7 @@ pub fn verify_agg(
     result
 }
 
-/// Verify the proof-of-possession of every BLS key registered in `vset`.
+/// Verify possession and uniqueness of every BLS key registered in `vset`.
 ///
 /// Members with an empty BLS column (secp-only members) are skipped — they
 /// register no BLS key and so present no rogue-key surface. For every member
@@ -231,6 +289,7 @@ pub fn verify_agg(
 /// a vset from an untrusted source (reconfig `next_set`, sync, checkpoint) so a
 /// rogue BLS key can never be admitted into the fast-aggregate set.
 pub fn verify_vset_pops(vset: &ValidatorSet) -> bool {
+    let mut seen = BTreeSet::new();
     for m in vset.members() {
         if m.bls_pubkey.is_empty() {
             continue; // secp-only member: no BLS key to validate
@@ -241,11 +300,40 @@ pub fn verify_vset_pops(vset: &ValidatorSet) -> bool {
         ) else {
             return false; // BLS column present but unparseable
         };
-        if !pop_verify(&pk, &pop) {
+        if !seen.insert(pk.to_bytes()) || !pop_verify(&pk, &pop) {
             return false;
         }
     }
     true
+}
+
+/// Check the newly admitted roster against its authenticated predecessor. A
+/// continuing identity keeps its secp key and may rotate to a fresh BLS key;
+/// a key owned in either set cannot move to a different identity in that handover.
+pub fn verify_vset_transition(previous: &ValidatorSet, next: &ValidatorSet) -> bool {
+    if !verify_vset_pops(next) {
+        return false;
+    }
+    let mut owners = BTreeMap::new();
+    let mut identities = BTreeMap::new();
+    for member in previous.members() {
+        identities.insert(member.node_id, member.pubkey.as_slice());
+        if !member.bls_pubkey.is_empty()
+            && owners
+                .insert(member.bls_pubkey.as_slice(), member.node_id)
+                .is_some()
+        {
+            return false;
+        }
+    }
+    next.members().iter().all(|member| {
+        identities
+            .get(&member.node_id)
+            .is_none_or(|pk| *pk == member.pubkey.as_slice())
+            && owners
+                .get(member.bls_pubkey.as_slice())
+                .is_none_or(|owner| *owner == member.node_id)
+    })
 }
 
 #[cfg(test)]
@@ -381,6 +469,109 @@ mod tests {
         assert!(matches!(agg, AggSig::Bls(_)));
         assert!(BlsMultiSig::verify(&agg, &msg, Domain::Vote, &vs).is_ok());
         assert!(verify_agg(&agg, &msg, Domain::Vote, &vs).is_ok());
+    }
+
+    #[test]
+    fn timeout_quorum_authenticates_each_signers_statement() {
+        let (kps, blss, vs) = setup_bls(4);
+        // Two honest timeouts can report the same view, while another has more recent evidence.
+        let mut by_signer: Vec<_> = kps
+            .iter()
+            .zip(blss.iter())
+            .zip([8_u8, 8, 9])
+            .map(|((secp, bls), view)| {
+                let message = Hash([view; 32]);
+                (
+                    secp.node_id(),
+                    message,
+                    bls.sign(Domain::TimeoutStatement, &message.0)
+                        .to_bytes()
+                        .to_vec(),
+                )
+            })
+            .collect();
+        by_signer.sort_by_key(|row| row.0);
+        let votes: Vec<_> = by_signer
+            .iter()
+            .map(|(id, _, sig)| (*id, sig.clone()))
+            .collect();
+        let statements: Vec<_> = by_signer.iter().map(|(id, msg, _)| (*id, *msg)).collect();
+        let AggSig::Bls(agg) = BlsMultiSig::aggregate(&votes) else {
+            panic!("expected BLS");
+        };
+        assert!(verify_timeout_statements(&agg, &statements, &vs).is_ok());
+
+        let mut changed = statements.clone();
+        changed[0].1 = Hash([10; 32]);
+        assert!(verify_timeout_statements(&agg, &changed, &vs).is_err());
+        let mut reordered = statements.clone();
+        reordered.swap(0, 2);
+        assert!(verify_timeout_statements(&agg, &reordered, &vs).is_err());
+        let mut repeated = statements.clone();
+        repeated[1] = repeated[0];
+        assert!(verify_timeout_statements(&agg, &repeated, &vs).is_err());
+        assert!(verify_timeout_statements(&agg, &statements[..2], &vs).is_err());
+
+        let AggSig::Bls(below) = BlsMultiSig::aggregate(&votes[..2]) else {
+            panic!("expected BLS");
+        };
+        assert!(matches!(
+            verify_timeout_statements(&below, &statements[..2], &vs),
+            Err(AggError::BelowQuorum { .. })
+        ));
+        let by_id = |id| kps.iter().position(|key| key.node_id() == id).unwrap();
+        let legacy_votes: Vec<_> = statements
+            .iter()
+            .map(|(id, msg)| {
+                (
+                    *id,
+                    blss[by_id(*id)]
+                        .sign(Domain::Timeout, &msg.0)
+                        .to_bytes()
+                        .to_vec(),
+                )
+            })
+            .collect();
+        let AggSig::Bls(legacy) = BlsMultiSig::aggregate(&legacy_votes) else {
+            panic!("expected BLS");
+        };
+        assert!(verify_timeout_statements(&legacy, &statements, &vs).is_err());
+    }
+
+    #[test]
+    fn timeout_quorum_refuses_the_same_bls_key_under_distinct_ids() {
+        let (_, blss, vs) = setup_bls(4);
+        let mut members = vs.members().to_vec();
+        for member in members.iter_mut().take(3) {
+            member.bls_pubkey = blss[0].public().to_bytes().to_vec();
+            member.bls_pop = blss[0].prove_possession().to_bytes().to_vec();
+        }
+        let repeated_key_set = ValidatorSet::new_members(members);
+        assert!(!verify_vset_pops(&repeated_key_set)); // Roster admission also requires key uniqueness.
+        let statements: Vec<_> = repeated_key_set.members()[..3]
+            .iter()
+            .enumerate()
+            .map(|(index, member)| (member.node_id, Hash([index as u8; 32])))
+            .collect();
+        let votes: Vec<_> = statements
+            .iter()
+            .map(|(id, msg)| {
+                (
+                    *id,
+                    blss[0]
+                        .sign(Domain::TimeoutStatement, &msg.0)
+                        .to_bytes()
+                        .to_vec(),
+                )
+            })
+            .collect();
+        let AggSig::Bls(agg) = BlsMultiSig::aggregate(&votes) else {
+            panic!("expected BLS");
+        };
+        assert!(matches!(
+            verify_timeout_statements(&agg, &statements, &repeated_key_set),
+            Err(AggError::DuplicateBlsKey(_))
+        ));
     }
 
     #[test]
@@ -537,6 +728,33 @@ mod tests {
     }
 
     // Proof-of-possession registration.
+
+    #[test]
+    fn adjacent_rosters_preserve_secp_identity_and_bls_ownership() {
+        let (_, _, current) = setup_bls(4);
+        let mut members = current.members().to_vec();
+        let fresh = BlsSecretKey::from_seed(800);
+        members[0].bls_pubkey = fresh.public().to_bytes().to_vec();
+        members[0].bls_pop = fresh.prove_possession().to_bytes().to_vec();
+        let rotated = ValidatorSet::new_members(members.clone());
+        assert!(verify_vset_transition(&current, &rotated));
+        let (_, secp) = setup(4);
+        assert!(verify_vset_transition(&secp, &secp));
+        members[1].bls_pubkey = current.members()[0].bls_pubkey.clone();
+        members[1].bls_pop = current.members()[0].bls_pop.clone();
+        let transferred = ValidatorSet::new_members(members.clone());
+        assert!(
+            verify_vset_pops(&transferred),
+            "each set is individually valid"
+        );
+        assert!(!verify_vset_transition(&current, &transferred));
+        let mut changed_identity = rotated.members().to_vec();
+        changed_identity[0].pubkey = Keypair::from_seed(810).pubkey_bytes();
+        assert!(!verify_vset_transition(
+            &current,
+            &ValidatorSet::new_members(changed_identity)
+        ));
+    }
 
     #[test]
     fn vset_pops_accept_valid_and_reject_forged() {

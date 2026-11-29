@@ -32,6 +32,12 @@ impl Signer for DeterministicSigner {
     fn sign_bls_vote(&self, message: &[u8]) -> Vec<u8> {
         self.bls.sign(Domain::Vote, message).to_bytes().to_vec()
     }
+    fn sign_bls_timeout(&self, message: &[u8]) -> Vec<u8> {
+        self.bls
+            .sign(Domain::TimeoutStatement, message)
+            .to_bytes()
+            .to_vec()
+    }
 }
 
 pub(crate) struct NodeDriver {

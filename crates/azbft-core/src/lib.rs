@@ -3,12 +3,17 @@
 pub mod ancestry;
 pub mod blocktree;
 pub mod command;
+pub mod endorsement;
 pub mod event;
 pub mod evidence;
 pub mod handle;
+mod nec_receipt;
+pub mod opportunity;
 pub mod pacemaker;
 pub mod reconfig;
 pub mod state;
+pub mod tail_evidence;
+mod timeout_statement;
 pub use blocktree::*;
 pub use command::*;
 pub use event::*;

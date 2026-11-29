@@ -36,6 +36,12 @@ pub struct SafetySnapshot {
     pub epoch: u64,
     pub last_voted_round: Round,
     pub preferred_round: Round,
+    /// Optional local positive commitments. The enclosing epoch and watermarks
+    /// fence this window; missing evidence never authorizes non-endorsement.
+    // Keep the original Borsh watermark representation unchanged. Only the
+    // versioned extension of the local durable slot carries this advisory data.
+    #[borsh(skip)]
+    pub endorsements: Option<crate::endorsement::EndorsementWindow>,
 }
 
 /// Immutable leader context chosen before external proposal preparation.

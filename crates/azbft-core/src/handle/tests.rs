@@ -3,6 +3,58 @@ use crate::command::Command;
 use crate::state::{ConsensusCore, Signer};
 use azbft_crypto::keypair::Keypair;
 
+#[test]
+fn latest_local_timeout_signs_a_bls_statement_not_the_legacy_round_signature() {
+    use azbft_crypto::bls::BlsSecretKey;
+    struct Dual(Keypair, BlsSecretKey);
+    impl Signer for Dual {
+        fn node_id(&self) -> NodeId {
+            self.0.node_id()
+        }
+        fn sign(&self, domain: Domain, msg: &[u8]) -> Vec<u8> {
+            self.0.sign(domain, msg)
+        }
+        fn sign_bls_timeout(&self, msg: &[u8]) -> Vec<u8> {
+            self.1
+                .sign(Domain::TimeoutStatement, msg)
+                .to_bytes()
+                .to_vec()
+        }
+    }
+    let kp = Keypair::from_seed(704);
+    let sk = BlsSecretKey::from_seed(1704);
+    let set = ValidatorSet::new_members(vec![Member::new(
+        kp.node_id(),
+        kp.pubkey_bytes(),
+        sk.public().to_bytes().to_vec(),
+        sk.prove_possession().to_bytes().to_vec(),
+        1,
+    )]);
+    let mut core = ConsensusCore::with_signer_restored_scheme(
+        0,
+        set,
+        300,
+        Box::new(Dual(kp, sk)),
+        None,
+        vec![],
+        AggScheme::Bls,
+    );
+    core.enable_bls_timeout_statements(Hash([42; 32]));
+    let commands = core.handle(Event::LocalTimeout(Round(1)), 0);
+    let timed = commands
+        .iter()
+        .find_map(|c| match c {
+            Command::Broadcast(ConsensusMessage::Timeout(t)) => Some(t),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(
+        timed.sig.len(),
+        96,
+        "a real BLS timeout, not the legacy secp statement"
+    );
+}
+
 /// A `Signer` that wraps one validator keypair. Signing stays deterministic
 /// (ECDSA-over-prehash), so the core remains a pure transition.
 struct TestSigner(Keypair);
@@ -413,7 +465,7 @@ fn nonconsecutive_round_needs_valid_tc() {
         .collect();
     let valid_tc = TimeoutCert {
         round: tc_round,
-        agg: SecpMultiSig::aggregate(&tc_sigs),
+        agg: SecpMultiSig::aggregate(&tc_sigs).into(),
         high_qc: pqc.clone(),
     };
 
@@ -531,7 +583,7 @@ fn nonconsecutive_round_with_subquorum_tc_is_not_voted() {
         .collect();
     let bad_tc = TimeoutCert {
         round: tc_round,
-        agg: SecpMultiSig::aggregate(&tc_sigs),
+        agg: SecpMultiSig::aggregate(&tc_sigs).into(),
         high_qc: pqc.clone(),
     };
     let l10 = vset.leader(Round(10));
@@ -607,7 +659,7 @@ fn cross_epoch_tc_replay_is_rejected() {
             .collect();
         TimeoutCert {
             round: Round(9),
-            agg: SecpMultiSig::aggregate(&sigs),
+            agg: SecpMultiSig::aggregate(&sigs).into(),
             high_qc: pqc.clone(),
         }
     };
@@ -1214,7 +1266,7 @@ fn epoch_ending_rejects_ordinary_blocks_past_plus_one() {
         .collect();
     let tc2 = TimeoutCert {
         round: Round(2),
-        agg: SecpMultiSig::aggregate(&tc2_sigs),
+        agg: SecpMultiSig::aggregate(&tc2_sigs).into(),
         high_qc: QuorumCert::genesis(),
     };
     let prop = Proposal {
@@ -1279,7 +1331,7 @@ fn epoch_ending_votes_for_the_exact_locked_retry_after_timeout() {
         },
         last_round_tc: Some(TimeoutCert {
             round: Round(2),
-            agg: SecpMultiSig::aggregate(&tc2_sigs),
+            agg: SecpMultiSig::aggregate(&tc2_sigs).into(),
             high_qc: QuorumCert::genesis(),
         }),
     };
@@ -1360,7 +1412,7 @@ fn timed_out_boundary_retry_produces_an_existing_wire_epoch_change_cert() {
         },
         last_round_tc: Some(TimeoutCert {
             round: Round(2),
-            agg: SecpMultiSig::aggregate(&timeout_signatures),
+            agg: SecpMultiSig::aggregate(&timeout_signatures).into(),
             high_qc: first_qc,
         }),
     };
