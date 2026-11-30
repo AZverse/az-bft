@@ -30,11 +30,15 @@ pub struct AppHashCert {
     pub voters: Vec<NodeId>,
 }
 
-/// Portable statement of an execution-state commitment, bound to its historical
-/// validator set. This is additive to the driver-only AppHash messages above.
+/// Portable statement of an execution-state commitment, bound to its chain
+/// (chain id and genesis hash) and its historical validator set. This is
+/// additive to the driver-only AppHash messages above.
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
 pub struct AppHashStatementV1 {
     pub chain_id: u64,
+    /// The chain's genesis hash, so a statement signed on one network is not
+    /// valid on another that reuses the chain id and validator keys.
+    pub genesis_hash: Hash,
     pub epoch: u64,
     pub validator_set_hash: Hash,
     pub height: u64,

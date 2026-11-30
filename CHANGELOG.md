@@ -31,6 +31,17 @@ Semantic Versioning for source releases, including prerelease identifiers.
   (`ConsensusCore::signing_blocked`).
 - Vote and timeout signatures are verified optimistically in batches when a
   threshold decision depends on them; invalid signatures are dropped.
+- Timeout-certificate verification leaves out groups whose aggregate public key
+  is the identity (validators whose secret keys sum to zero); such a group's
+  signatures must sum to the identity. A node verifies each timeout
+  certificate it forms before adopting it.
+- `SafetySnapshot` also carries `lock_qc` (the QC that set `preferred_round`)
+  and `lock_block` (the block it certifies, when held). Hosts persist them with
+  the watermarks and restore them with `ConsensusCore::restore_lock` after
+  `restore_committed_tip`, so validators can make progress after a restart that
+  loses every in-memory certificate. `restore_committed_tip` no longer lowers a
+  higher `high_qc` or round.
+- `AppHashStatementV1` binds the chain's genesis hash (`genesis_hash`).
 - Devnet transcripts carry the chain hash (transcript version 2).
 
 ### Added

@@ -41,6 +41,7 @@ fn setup() -> (
     let vset = ValidatorSet::new_members(validators.iter().map(member).collect());
     let statement = AppHashStatementV1 {
         chain_id: 1337,
+        genesis_hash: Hash([0x5e; 32]),
         epoch: 7,
         validator_set_hash: validator_set_hash(&vset),
         height: 10_000,
