@@ -311,26 +311,92 @@ pub fn aggregate_verify_distinct(
 
 /// Optimistically verify many signatures over the **same** message.
 ///
-/// The signatures are summed and checked with one fast-aggregate-verify. Only
-/// when that fails is the set split in halves recursively, so a batch with `k`
-/// invalid entries costs `O(k log n)` aggregate checks instead of `n` single
-/// verifications. Returns one flag per input, in input order. Deterministic:
-/// no randomness is involved, only the aggregation order of the inputs.
+/// Each entry `i` gets a 64-bit scalar `r_i`, and the batch is checked as one
+/// signature: `Σ r_i·σ_i` against `Σ r_i·pk_i`. Only when that fails is the
+/// set split in halves recursively, so a batch with `k` invalid entries costs
+/// `O(k log n)` combined checks instead of `n` single verifications. Returns
+/// one flag per input, in input order.
+///
+/// The scalars keep invalid signatures from passing together: without them,
+/// signatures `σ_a + Δ` and `σ_b − Δ` sum to a valid aggregate although
+/// neither verifies. With them, such a pair passes only if `r_a = r_b`. The
+/// scalars are derived by hashing the message and every entry, so they are
+/// deterministic, unknown to anyone choosing the entries before seeing them
+/// all, and change with any entry; they never leave this function.
+///
+/// A signature outside the prime-order subgroup is invalid on its own and is
+/// rejected before combining.
 pub fn verify_batch_same_message(
     d: Domain,
     msg: &[u8],
     items: &[(BlsPublicKey, BlsSignature)],
 ) -> Vec<bool> {
     let mut valid = vec![false; items.len()];
-    let indices: Vec<usize> = (0..items.len()).collect();
-    bisect_same_message(d, msg, items, &indices, &mut valid);
+    let indices: Vec<usize> = (0..items.len())
+        .filter(|i| items[*i].1 .0.validate(true).is_ok())
+        .collect();
+    let scalars = batch_scalars(d, msg, items);
+    bisect_same_message(d, msg, items, &scalars, &indices, &mut valid);
     valid
+}
+
+/// Bits of each batch-verification scalar.
+const BATCH_SCALAR_BITS: usize = 64;
+
+/// One non-zero 64-bit little-endian scalar per entry, from a hash of the
+/// domain, the message and every entry.
+fn batch_scalars(
+    d: Domain,
+    msg: &[u8],
+    items: &[(BlsPublicKey, BlsSignature)],
+) -> Vec<[u8; BATCH_SCALAR_BITS / 8]> {
+    let mut seed = blake3::Hasher::new();
+    seed.update(b"azbft-bls-batch-scalars-v1");
+    seed.update(&digest(d, msg));
+    seed.update(&(items.len() as u64).to_le_bytes());
+    for (pk, sig) in items {
+        seed.update(&pk.to_bytes());
+        seed.update(&sig.to_bytes());
+    }
+    let seed = seed.finalize();
+    (0..items.len() as u64)
+        .map(|i| {
+            let mut h = blake3::Hasher::new();
+            h.update(seed.as_bytes());
+            h.update(&i.to_le_bytes());
+            let mut scalar = [0u8; BATCH_SCALAR_BITS / 8];
+            scalar.copy_from_slice(&h.finalize().as_bytes()[..BATCH_SCALAR_BITS / 8]);
+            scalar[0] |= 1;
+            scalar
+        })
+        .collect()
+}
+
+/// Whether `Σ r_i·σ_i` verifies against `Σ r_i·pk_i` over the entries `indices`.
+fn combined_verify(
+    d: Domain,
+    msg: &[u8],
+    items: &[(BlsPublicKey, BlsSignature)],
+    scalars: &[[u8; BATCH_SCALAR_BITS / 8]],
+    indices: &[usize],
+) -> bool {
+    use blst::MultiPoint;
+    let sigs: Vec<Signature> = indices.iter().map(|i| items[*i].1 .0).collect();
+    let pks: Vec<PublicKey> = indices.iter().map(|i| items[*i].0 .0).collect();
+    let packed: Vec<u8> = indices.iter().flat_map(|i| scalars[*i]).collect();
+    let sig = sigs
+        .as_slice()
+        .mult(&packed, BATCH_SCALAR_BITS)
+        .to_signature();
+    let pk = PublicKey::from_aggregate(&pks.as_slice().mult(&packed, BATCH_SCALAR_BITS));
+    sig.verify(true, &digest(d, msg), DST, &[], &pk, false) == BLST_ERROR::BLST_SUCCESS
 }
 
 fn bisect_same_message(
     d: Domain,
     msg: &[u8],
     items: &[(BlsPublicKey, BlsSignature)],
+    scalars: &[[u8; BATCH_SCALAR_BITS / 8]],
     indices: &[usize],
     valid: &mut [bool],
 ) {
@@ -342,19 +408,15 @@ fn bisect_same_message(
         valid[indices[0]] = bls_verify(d, msg, sig, pk);
         return;
     }
-    let sigs: Vec<BlsSignature> = indices.iter().map(|i| items[*i].1.clone()).collect();
-    let pks: Vec<BlsPublicKey> = indices.iter().map(|i| items[*i].0.clone()).collect();
-    if let Some(agg) = aggregate_signatures(&sigs) {
-        if fast_aggregate_verify(d, msg, &agg, &pks) {
-            for i in indices {
-                valid[*i] = true;
-            }
-            return;
+    if combined_verify(d, msg, items, scalars, indices) {
+        for i in indices {
+            valid[*i] = true;
         }
+        return;
     }
     let (left, right) = indices.split_at(indices.len() / 2);
-    bisect_same_message(d, msg, items, left, valid);
-    bisect_same_message(d, msg, items, right, valid);
+    bisect_same_message(d, msg, items, scalars, left, valid);
+    bisect_same_message(d, msg, items, scalars, right, valid);
 }
 
 #[cfg(test)]
@@ -704,6 +766,36 @@ mod tests {
             assert_eq!(*f, i != 2 && i != 7, "entry {i}");
         }
         assert!(verify_batch_same_message(Domain::Vote, msg, &[]).is_empty());
+    }
+
+    /// Two invalid signatures whose errors cancel (`σ_a + Δ` and `σ_b − Δ`)
+    /// sum to a valid aggregate; the batch must still flag both.
+    #[test]
+    fn same_message_batches_flag_signatures_whose_errors_cancel() {
+        let msg = b"vote";
+        let keys: Vec<_> = (0..5u64)
+            .map(|i| BlsSecretKey::from_seed(980 + i))
+            .collect();
+        let mut items: Vec<_> = keys
+            .iter()
+            .map(|k| (k.public(), k.sign(Domain::Vote, msg)))
+            .collect();
+        let delta = BlsSecretKey::from_seed(999);
+        let minus_delta = crate::test_keys::negated_bls_key(&delta);
+        items[1].1 =
+            aggregate_signatures(&[items[1].1.clone(), delta.sign(Domain::Vote, msg)]).unwrap();
+        items[3].1 =
+            aggregate_signatures(&[items[3].1.clone(), minus_delta.sign(Domain::Vote, msg)])
+                .unwrap();
+        // The plain sum still verifies: only the scalars tell the entries apart.
+        let sum =
+            aggregate_signatures(&items.iter().map(|i| i.1.clone()).collect::<Vec<_>>()).unwrap();
+        let pks: Vec<_> = items.iter().map(|i| i.0.clone()).collect();
+        assert!(fast_aggregate_verify(Domain::Vote, msg, &sum, &pks));
+        assert_eq!(
+            verify_batch_same_message(Domain::Vote, msg, &items),
+            vec![true, false, true, false, true]
+        );
     }
 
     /// A pair of keys whose secret keys sum to zero (`sk` and `-sk`), each with
