@@ -20,7 +20,7 @@ license = "Apache-2.0"
 borsh = { version = "1", features = ["derive"] }
 blake3 = "1"
 blst = "0.3"
-k256 = { version = "0.13", features = ["ecdsa"] }
+k256 = { version = "0.14", features = ["ecdsa"] }
 proptest = "1"
 rand_core = "0.6"
 thiserror = "2"
