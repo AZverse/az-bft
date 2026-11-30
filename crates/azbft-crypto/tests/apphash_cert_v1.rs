@@ -1,5 +1,5 @@
 use azbft_crypto::aggregator::{aggregate, AggError};
-use azbft_crypto::apphash::{verify_app_hash_cert_v1, AppHashCertError};
+use azbft_crypto::apphash::{verify_app_hash_cert_v1, AppHashCertError, AppHashCertScope};
 use azbft_crypto::bls::BlsSecretKey;
 use azbft_crypto::domain::Domain;
 use azbft_crypto::keypair::Keypair;
@@ -50,6 +50,13 @@ fn setup() -> (
     (validators, vset, statement)
 }
 
+/// The scope `setup`'s statement belongs to.
+const SCOPE: AppHashCertScope = AppHashCertScope {
+    chain_id: 1337,
+    genesis_hash: Hash([0x5e; 32]),
+    epoch: 7,
+};
+
 fn votes(
     validators: &[(Keypair, BlsSecretKey)],
     statement: &AppHashStatementV1,
@@ -87,7 +94,7 @@ fn apphash_certificate_v1_accepts_three_of_four_stake() {
         statement.clone(),
         &votes(&validators, &statement, Domain::AppHash, 3),
     );
-    assert!(verify_app_hash_cert_v1(&cert, &vset).is_ok());
+    assert!(verify_app_hash_cert_v1(&cert, &SCOPE, &vset).is_ok());
 }
 
 #[test]
@@ -100,7 +107,7 @@ fn apphash_certificate_v1_rejects_mismatched_validator_set_hash() {
     );
     cert.statement.validator_set_hash = Hash([0xff; 32]);
     assert!(matches!(
-        verify_app_hash_cert_v1(&cert, &vset),
+        verify_app_hash_cert_v1(&cert, &SCOPE, &vset),
         Err(AppHashCertError::ValidatorSetHashMismatch)
     ));
 }
@@ -114,7 +121,7 @@ fn apphash_certificate_v1_rejects_below_quorum() {
         &votes(&validators, &statement, Domain::AppHash, 2),
     );
     assert!(matches!(
-        verify_app_hash_cert_v1(&cert, &vset),
+        verify_app_hash_cert_v1(&cert, &SCOPE, &vset),
         Err(AppHashCertError::Aggregate(AggError::BelowQuorum {
             got: 2,
             need: 3
@@ -134,7 +141,7 @@ fn apphash_certificate_v1_rejects_non_canonical_signers() {
     bytes.push(0);
     cert.agg.signers = SignerBitmap::from_bytes(bytes);
     assert!(matches!(
-        verify_app_hash_cert_v1(&cert, &vset),
+        verify_app_hash_cert_v1(&cert, &SCOPE, &vset),
         Err(AppHashCertError::Aggregate(AggError::NonCanonical))
     ));
 }
@@ -149,7 +156,7 @@ fn apphash_certificate_v1_rejects_a_non_signer_named_as_signer() {
     );
     cert.agg.signers = SignerBitmap::from_indices(4, [0, 1, 2, 3]).unwrap();
     assert!(matches!(
-        verify_app_hash_cert_v1(&cert, &vset),
+        verify_app_hash_cert_v1(&cert, &SCOPE, &vset),
         Err(AppHashCertError::Aggregate(AggError::BadSig))
     ));
 }
@@ -165,7 +172,7 @@ fn apphash_certificate_v1_rejects_malformed_signature() {
         },
     };
     assert!(matches!(
-        verify_app_hash_cert_v1(&cert, &vset),
+        verify_app_hash_cert_v1(&cert, &SCOPE, &vset),
         Err(AppHashCertError::Aggregate(AggError::Malformed(_)))
     ));
 }
@@ -179,7 +186,34 @@ fn apphash_certificate_v1_rejects_vote_domain_signature() {
         &votes(&validators, &statement, Domain::Vote, 3),
     );
     assert!(matches!(
-        verify_app_hash_cert_v1(&cert, &vset),
+        verify_app_hash_cert_v1(&cert, &SCOPE, &vset),
         Err(AppHashCertError::Aggregate(AggError::BadSig))
+    ));
+}
+
+#[test]
+fn apphash_certificate_v1_rejects_another_chain_genesis_or_epoch() {
+    let (validators, vset, statement) = setup();
+    let cert = cert(
+        &vset,
+        statement.clone(),
+        &votes(&validators, &statement, Domain::AppHash, 3),
+    );
+    let scope = |chain_id, genesis_hash, epoch| AppHashCertScope {
+        chain_id,
+        genesis_hash,
+        epoch,
+    };
+    assert!(matches!(
+        verify_app_hash_cert_v1(&cert, &scope(1338, SCOPE.genesis_hash, 7), &vset),
+        Err(AppHashCertError::ChainIdMismatch)
+    ));
+    assert!(matches!(
+        verify_app_hash_cert_v1(&cert, &scope(1337, Hash([0x5f; 32]), 7), &vset),
+        Err(AppHashCertError::GenesisHashMismatch)
+    ));
+    assert!(matches!(
+        verify_app_hash_cert_v1(&cert, &scope(1337, SCOPE.genesis_hash, 8), &vset),
+        Err(AppHashCertError::EpochMismatch)
     ));
 }
