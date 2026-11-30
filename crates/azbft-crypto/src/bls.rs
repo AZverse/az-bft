@@ -255,6 +255,86 @@ pub fn pop_verify(pk: &BlsPublicKey, pop: &BlsSignature) -> bool {
     pop.0.verify(true, &pk_bytes, DST_POP, &[], &pk.0, true) == BLST_ERROR::BLST_SUCCESS
 }
 
+/// Verify one aggregate signature over several **distinct** messages, where
+/// `group_pks[i]` is the already-aggregated public key of everyone who signed
+/// `msgs[i]` under domain `d`.
+///
+/// Checks `e(agg_sig, g1) == prod_i e(H(digest(d, msgs[i])), group_pks[i])`
+/// with `len + 1` Miller loops and one final exponentiation. Sound for keys
+/// admitted with a valid proof of possession; callers additionally require the
+/// messages to be pairwise distinct. Returns `false` for empty or mismatched
+/// inputs and for a repeated message.
+pub fn aggregate_verify_distinct(
+    d: Domain,
+    msgs: &[&[u8]],
+    group_pks: &[BlsPublicKey],
+    agg_sig: &BlsSignature,
+) -> bool {
+    if msgs.is_empty() || msgs.len() != group_pks.len() {
+        return false;
+    }
+    let digests: Vec<[u8; 32]> = msgs.iter().map(|m| digest(d, m)).collect();
+    for (i, a) in digests.iter().enumerate() {
+        if digests[i + 1..].contains(a) {
+            return false;
+        }
+    }
+    let msg_refs: Vec<&[u8]> = digests.iter().map(|m| m.as_slice()).collect();
+    let pk_refs: Vec<&PublicKey> = group_pks.iter().map(|p| &p.0).collect();
+    agg_sig
+        .0
+        .aggregate_verify(true, &msg_refs, DST, &pk_refs, false)
+        == BLST_ERROR::BLST_SUCCESS
+}
+
+/// Optimistically verify many signatures over the **same** message.
+///
+/// The signatures are summed and checked with one fast-aggregate-verify. Only
+/// when that fails is the set split in halves recursively, so a batch with `k`
+/// invalid entries costs `O(k log n)` aggregate checks instead of `n` single
+/// verifications. Returns one flag per input, in input order. Deterministic:
+/// no randomness is involved, only the aggregation order of the inputs.
+pub fn verify_batch_same_message(
+    d: Domain,
+    msg: &[u8],
+    items: &[(BlsPublicKey, BlsSignature)],
+) -> Vec<bool> {
+    let mut valid = vec![false; items.len()];
+    let indices: Vec<usize> = (0..items.len()).collect();
+    bisect_same_message(d, msg, items, &indices, &mut valid);
+    valid
+}
+
+fn bisect_same_message(
+    d: Domain,
+    msg: &[u8],
+    items: &[(BlsPublicKey, BlsSignature)],
+    indices: &[usize],
+    valid: &mut [bool],
+) {
+    if indices.is_empty() {
+        return;
+    }
+    if indices.len() == 1 {
+        let (pk, sig) = &items[indices[0]];
+        valid[indices[0]] = bls_verify(d, msg, sig, pk);
+        return;
+    }
+    let sigs: Vec<BlsSignature> = indices.iter().map(|i| items[*i].1.clone()).collect();
+    let pks: Vec<BlsPublicKey> = indices.iter().map(|i| items[*i].0.clone()).collect();
+    if let Some(agg) = aggregate_signatures(&sigs) {
+        if fast_aggregate_verify(d, msg, &agg, &pks) {
+            for i in indices {
+                valid[*i] = true;
+            }
+            return;
+        }
+    }
+    let (left, right) = indices.split_at(indices.len() / 2);
+    bisect_same_message(d, msg, items, left, valid);
+    bisect_same_message(d, msg, items, right, valid);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -524,4 +604,83 @@ mod tests {
     const EXPECTED_SIG_SEED1: [u8; BLS_SIGNATURE_LEN] = SIG_SEED1;
 
     include!("bls_test_vectors.rs");
+
+    #[test]
+    fn distinct_message_aggregate_verifies_and_rejects_swaps() {
+        let sks: Vec<_> = (0..5u64)
+            .map(|i| BlsSecretKey::from_seed(300 + i))
+            .collect();
+        let (m1, m2) = (b"rank-a".as_slice(), b"rank-b".as_slice());
+        // signers 0..3 sign m1, signers 3..5 sign m2
+        let mut sigs = Vec::new();
+        for (i, sk) in sks.iter().enumerate() {
+            sigs.push(sk.sign(Domain::Timeout, if i < 3 { m1 } else { m2 }));
+        }
+        let agg = aggregate_signatures(&sigs).unwrap();
+        let g1 =
+            aggregate_pubkeys(&sks[..3].iter().map(|s| s.public()).collect::<Vec<_>>()).unwrap();
+        let g2 =
+            aggregate_pubkeys(&sks[3..].iter().map(|s| s.public()).collect::<Vec<_>>()).unwrap();
+        assert!(aggregate_verify_distinct(
+            Domain::Timeout,
+            &[m1, m2],
+            &[g1.clone(), g2.clone()],
+            &agg
+        ));
+        // messages swapped between groups
+        assert!(!aggregate_verify_distinct(
+            Domain::Timeout,
+            &[m2, m1],
+            &[g1.clone(), g2.clone()],
+            &agg
+        ));
+        // a signer moved between groups
+        let g1b =
+            aggregate_pubkeys(&sks[..2].iter().map(|s| s.public()).collect::<Vec<_>>()).unwrap();
+        let g2b =
+            aggregate_pubkeys(&sks[2..].iter().map(|s| s.public()).collect::<Vec<_>>()).unwrap();
+        assert!(!aggregate_verify_distinct(
+            Domain::Timeout,
+            &[m1, m2],
+            &[g1b, g2b],
+            &agg
+        ));
+        // wrong domain, repeated message, empty input
+        assert!(!aggregate_verify_distinct(
+            Domain::Vote,
+            &[m1, m2],
+            &[g1.clone(), g2.clone()],
+            &agg
+        ));
+        assert!(!aggregate_verify_distinct(
+            Domain::Timeout,
+            &[m1, m1],
+            &[g1, g2],
+            &agg
+        ));
+        assert!(!aggregate_verify_distinct(Domain::Timeout, &[], &[], &agg));
+    }
+
+    #[test]
+    fn batch_same_message_flags_exactly_the_invalid_signatures() {
+        let sks: Vec<_> = (0..9u64)
+            .map(|i| BlsSecretKey::from_seed(400 + i))
+            .collect();
+        let msg = b"vote";
+        let mut items: Vec<_> = sks
+            .iter()
+            .map(|s| (s.public(), s.sign(Domain::Vote, msg)))
+            .collect();
+        assert!(verify_batch_same_message(Domain::Vote, msg, &items)
+            .iter()
+            .all(|v| *v));
+        // corrupt entries 2 and 7: one signs another message, one is another key's signature
+        items[2].1 = sks[2].sign(Domain::Vote, b"other");
+        items[7].1 = sks[0].sign(Domain::Vote, msg);
+        let flags = verify_batch_same_message(Domain::Vote, msg, &items);
+        for (i, f) in flags.iter().enumerate() {
+            assert_eq!(*f, i != 2 && i != 7, "entry {i}");
+        }
+        assert!(verify_batch_same_message(Domain::Vote, msg, &[]).is_empty());
+    }
 }
