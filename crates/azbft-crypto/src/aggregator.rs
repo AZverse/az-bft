@@ -131,17 +131,19 @@ fn verify_agg_inner(
 }
 
 /// Require a BLS public key with a valid proof of possession for **every**
-/// member. A member without a BLS key, or with a key or proof that does not
-/// decode or verify, invalidates the whole set. Hosts call this on every set
-/// they adopt (genesis, reconfiguration, checkpoint), so no rogue key ever
-/// enters same-message aggregation.
+/// member, and no BLS key held by two members. A member without a BLS key, or
+/// with a key or proof that does not decode or verify, or a key another member
+/// also holds, invalidates the whole set. Hosts call this on every set they
+/// adopt (genesis, reconfiguration, checkpoint), so no rogue key ever enters
+/// same-message aggregation, and one vote key never counts for two members.
 pub fn verify_vset_pops(vset: &ValidatorSet) -> bool {
+    let mut seen = std::collections::BTreeSet::new();
     vset.members().iter().all(|m| {
         match (
             BlsPublicKey::from_bytes(&m.bls_pubkey),
             BlsSignature::from_bytes(&m.bls_pop),
         ) {
-            (Some(pk), Some(pop)) => pop_verify(&pk, &pop),
+            (Some(pk), Some(pop)) => seen.insert(pk.to_bytes()) && pop_verify(&pk, &pop),
             _ => false,
         }
     })

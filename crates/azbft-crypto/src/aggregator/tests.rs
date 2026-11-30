@@ -145,6 +145,16 @@ fn vset_pops_require_a_valid_proof_for_every_member() {
     );
 }
 
+#[test]
+fn vset_pops_refuse_a_vote_key_held_by_two_members() {
+    let (validators, _) = setup(4);
+    let mut members: Vec<Member> = validators.iter().map(|v| v.member(1)).collect();
+    // Member 3 presents member 1's vote key and proof under its own identity.
+    members[3].bls_pubkey = members[1].bls_pubkey.clone();
+    members[3].bls_pop = members[1].bls_pop.clone();
+    assert!(!verify_vset_pops(&ValidatorSet::new_members(members)));
+}
+
 // ---- timeout certificates ----
 
 fn info(epoch: u64, round: u64, high_qc_round: u64) -> TimeoutInfo {
