@@ -93,7 +93,21 @@ impl ConsensusCore {
     pub fn start(&mut self) -> Vec<Command> {
         let mut out = Vec::new();
         self.enter_round(self.round, &mut out);
+        self.withhold_signed_output(&mut out);
         out
+    }
+
+    /// A core that may not sign (see `SigningBlocked`) still follows the
+    /// chain, but none of its votes, timeouts or proposals leave it.
+    fn withhold_signed_output(&self, cmds: &mut Vec<Command>) {
+        if self.signing_blocked.is_some() {
+            cmds.retain(|command| {
+                !matches!(
+                    command,
+                    Command::Send(_, _) | Command::Broadcast(_) | Command::CreatePayload { .. }
+                )
+            });
+        }
     }
 
     /// Dispatch an event, then enforce the persist-before-dependent-message
@@ -136,16 +150,7 @@ impl ConsensusCore {
         // a changed safety snapshot is synchronously persisted at index 0 below,
         // before every Send/Broadcast. Stable sorting preserves causal order
         // within each class (notably ancestors-first Commit order).
-        // A core that may not sign (see `SigningBlocked`) still follows the
-        // chain, but none of its votes, timeouts or proposals leave it.
-        if self.signing_blocked.is_some() {
-            cmds.retain(|command| {
-                !matches!(
-                    command,
-                    Command::Send(_, _) | Command::Broadcast(_) | Command::CreatePayload { .. }
-                )
-            });
-        }
+        self.withhold_signed_output(&mut cmds);
         cmds.sort_by_key(command_execution_class);
         if self.safety_snapshot() != before {
             cmds.insert(0, Command::Persist(self.safety_snapshot()));

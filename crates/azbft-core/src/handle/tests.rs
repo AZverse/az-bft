@@ -1,6 +1,6 @@
 use super::*;
 use crate::command::Command;
-use crate::state::{ConsensusCore, Signer};
+use crate::state::{ConsensusCore, Signer, SigningBlocked};
 use azbft_crypto::test_keys::TestValidator;
 
 /// The genesis hash every test core binds into its signatures.
@@ -4483,4 +4483,264 @@ fn tc_rule_rejects_extending_below_the_reported_high_qc_without_a_lock() {
     let (sibling, proposal) = round5_proposal(&p, &p.qc1, reported_qc1);
     let out = make_lagging().handle(Event::Proposal(proposal), 100);
     assert!(voted_for(&out, &sibling), "positive control");
+}
+
+// ---- BLS-only signing, chain binding and optimistic batch verification ----
+
+fn vote_for(k: &Kp, block_id: Hash, round: Round) -> Signed<Vote> {
+    sign_vote(
+        k,
+        &Vote {
+            epoch: 0,
+            block_id,
+            round,
+            voter: k.node_id(),
+        },
+    )
+}
+
+/// The collector of round-1 votes (leader of round 2), with b1 in its tree.
+fn round1_collector() -> (Vec<Kp>, ValidatorSet, ConsensusCore, Block) {
+    let (kps, vset) = validators();
+    let leader2 = vset.leader(Round(2));
+    let me_idx = kps.iter().position(|k| k.node_id() == leader2).unwrap();
+    let mut core = core_as(&vset, me_idx);
+    let b1 = block_round1(vset.leader(Round(1)), b"payload-1");
+    core.tree_insert_for_test(b1.clone());
+    (kps, vset, core, b1)
+}
+
+fn emits_signed_output(out: &[Command]) -> bool {
+    out.iter().any(|c| {
+        matches!(
+            c,
+            Command::Send(_, _) | Command::Broadcast(_) | Command::CreatePayload { .. }
+        )
+    })
+}
+
+#[test]
+fn a_core_over_a_set_without_valid_proofs_of_possession_never_signs() {
+    let (kps, vset) = validators();
+    let mut members = vset.members().to_vec();
+    members[1].bls_pop = vec![0; 96];
+    let broken = ValidatorSet::new_members(members);
+    let leader1 = broken.leader(Round(1));
+    let me_idx = kps.iter().position(|k| k.node_id() == leader1).unwrap();
+    let mut core = core_as(&broken, me_idx);
+    assert_eq!(
+        core.signing_blocked(),
+        Some(SigningBlocked::ValidatorSetWithoutValidPops)
+    );
+    assert!(!emits_signed_output(&core.start()));
+    assert!(!emits_signed_output(
+        &core.handle(Event::LocalTimeout(Round(1)), 0)
+    ));
+    // A member without a BLS key at all is rejected the same way.
+    let mut members = vset.members().to_vec();
+    members[2].bls_pubkey.clear();
+    members[2].bls_pop.clear();
+    let keyless = core_as(&ValidatorSet::new_members(members), me_idx);
+    assert_eq!(
+        keyless.signing_blocked(),
+        Some(SigningBlocked::ValidatorSetWithoutValidPops)
+    );
+}
+
+#[test]
+fn a_core_whose_vote_key_is_not_its_registered_key_never_signs() {
+    let (kps, vset) = validators();
+    let leader1 = vset.leader(Round(1));
+    let me = kps.iter().position(|k| k.node_id() == leader1).unwrap();
+    let mut identity = Kp::from_seed(1 + me as u64);
+    identity.0.bls = azbft_crypto::bls::BlsSecretKey::from_seed(77_777);
+    let mut core = ConsensusCore::with_signer(
+        CHAIN,
+        0,
+        vset.clone(),
+        100,
+        Box::new(TestSigner(identity)),
+        Kp::from_seed(999_999).pubkey_bytes(),
+    );
+    assert_eq!(
+        core.signing_blocked(),
+        Some(SigningBlocked::VoteKeyMismatch)
+    );
+    assert!(!emits_signed_output(&core.start()));
+    // The control: the same identity with its registered key signs.
+    let mut ok = core_as(&vset, me);
+    assert_eq!(ok.signing_blocked(), None);
+    assert!(emits_signed_output(&ok.start()));
+}
+
+#[test]
+fn votes_signed_for_another_genesis_hash_do_not_form_a_qc() {
+    let (kps, _vset, mut core, b1) = round1_collector();
+    for k in kps.iter().take(4) {
+        let digest = vote_digest(&Hash([0x5a; 32]), 0, &b1.id(), Round(1));
+        let vote = Signed {
+            inner: Vote {
+                epoch: 0,
+                block_id: b1.id(),
+                round: Round(1),
+                voter: k.node_id(),
+            },
+            sig: k.sign(Domain::Vote, &digest.0),
+        };
+        let _ = core.handle(Event::Vote(vote), 0);
+    }
+    assert_eq!(core.high_qc().round, Round(0));
+    assert_eq!(core.round(), Round(1));
+}
+
+#[test]
+fn an_invalid_vote_in_the_quorum_batch_is_dropped_and_the_next_valid_vote_completes_it() {
+    let (kps, vset, mut core, b1) = round1_collector();
+    let _ = core.handle(Event::Vote(vote_for(&kps[0], b1.id(), Round(1))), 0);
+    let _ = core.handle(Event::Vote(vote_for(&kps[1], b1.id(), Round(1))), 0);
+    // kps[2] "votes" with a signature over another block: decodable, invalid.
+    let mut forged = vote_for(&kps[2], Hash([9; 32]), Round(1));
+    forged.inner.block_id = b1.id();
+    let _ = core.handle(Event::Vote(forged), 0);
+    assert_eq!(core.round(), Round(1), "two valid votes are not a quorum");
+    let _ = core.handle(Event::Vote(vote_for(&kps[3], b1.id(), Round(1))), 0);
+    assert_eq!(core.round(), Round(2));
+    let qc = core.high_qc().clone();
+    assert_eq!(qc.block_id, b1.id());
+    assert!(!qc
+        .agg
+        .signers
+        .contains(vset.index_of(&kps[2].node_id()).unwrap()));
+    assert!(verify_agg(&qc.agg, &vd(&b1.id(), Round(1)), Domain::Vote, &vset).is_ok());
+}
+
+#[test]
+fn a_forged_vote_cannot_crowd_out_the_real_vote_of_the_same_voter() {
+    let (kps, _vset, mut core, b1) = round1_collector();
+    let mut forged = vote_for(&kps[2], Hash([9; 32]), Round(1));
+    forged.inner.block_id = b1.id();
+    let _ = core.handle(Event::Vote(forged), 0);
+    let _ = core.handle(Event::Vote(vote_for(&kps[2], b1.id(), Round(1))), 0);
+    let _ = core.handle(Event::Vote(vote_for(&kps[0], b1.id(), Round(1))), 0);
+    let _ = core.handle(Event::Vote(vote_for(&kps[1], b1.id(), Round(1))), 0);
+    assert_eq!(core.high_qc().block_id, b1.id());
+    assert_eq!(core.round(), Round(2));
+}
+
+#[test]
+fn an_unverifiable_first_vote_is_never_used_as_equivocation_evidence() {
+    let (kps, _vset, mut core, b1) = round1_collector();
+    // A forged record for kps[2] on another block arrives first ...
+    let mut forged = vote_for(&kps[0], Hash([7; 32]), Round(1));
+    forged.inner.voter = kps[2].node_id();
+    forged.inner.block_id = Hash([7; 32]);
+    let _ = core.handle(Event::Vote(forged), 0);
+    // ... then kps[2]'s real vote: no evidence against an honest voter.
+    let out = core.handle(Event::Vote(vote_for(&kps[2], b1.id(), Round(1))), 0);
+    assert!(find_equivocation(&out).is_none());
+    // A real conflicting vote by the same voter is evidence.
+    let out = core.handle(Event::Vote(vote_for(&kps[2], Hash([8; 32]), Round(1))), 0);
+    let proof = find_equivocation(&out).expect("real double vote");
+    assert!(crate::evidence::verify_equivocation_proof(
+        &CHAIN,
+        &proof,
+        &default_vset()
+    ));
+}
+
+#[test]
+fn timeouts_with_different_reported_ranks_form_a_grouped_tc() {
+    let (kps, vset) = validators();
+    let leader2 = vset.leader(Round(2));
+    let me_idx = kps.iter().position(|k| k.node_id() == leader2).unwrap();
+    let mut core = core_as(&vset, me_idx);
+    let b1 = block_round1(vset.leader(Round(1)), b"payload-1");
+    core.tree_insert_for_test(b1.clone());
+    let qc1 = qc_over(b1.id(), Round(1), &kps);
+    // Round 3 times out; two validators report QC1, one reports genesis.
+    core.advance_round(Round(3), RoundExit::Certified, &mut Vec::new());
+    let reports = [qc1.clone(), qc1.clone(), QuorumCert::genesis()];
+    for (k, high_qc) in kps.iter().zip(reports) {
+        let t = timeout_msg(0, Round(3), high_qc, k.node_id());
+        let _ = core.handle(Event::RemoteTimeout(sign_timeout(k, &t)), 0);
+    }
+    assert_eq!(core.round(), Round(4));
+    let tc = core.high_tc.clone().expect("tc formed");
+    assert_eq!(tc.groups.len(), 2);
+    assert_eq!(tc.max_high_qc_round(), Some(Round(1)));
+    assert_eq!(tc.high_qc, qc1);
+    assert_eq!(verify_timeout_cert(&CHAIN, &tc, &vset), Ok(()));
+}
+
+#[test]
+fn a_timeout_whose_statement_disagrees_with_its_qc_is_not_counted() {
+    let (kps, vset) = validators();
+    let mut core = core_as(&vset, 0);
+    let b1 = block_round1(vset.leader(Round(1)), b"payload-1");
+    core.tree_insert_for_test(b1.clone());
+    let qc1 = qc_over(b1.id(), Round(1), &kps);
+    core.advance_round(Round(3), RoundExit::Certified, &mut Vec::new());
+    for k in kps.iter().take(3) {
+        // Claims a genesis high QC in the signed statement but carries QC1.
+        let mut t = timeout_msg(0, Round(3), qc1.clone(), k.node_id());
+        t.info.high_qc_round = Round(0);
+        let _ = core.handle(Event::RemoteTimeout(sign_timeout(k, &t)), 0);
+    }
+    assert_eq!(core.round(), Round(3));
+    assert!(core.high_tc.is_none());
+}
+
+#[test]
+fn a_forged_timeout_is_dropped_and_the_next_valid_one_completes_the_tc() {
+    let (kps, vset) = validators();
+    let mut core = core_as(&vset, 0);
+    let t = |k: &Kp| timeout_msg(0, Round(1), QuorumCert::genesis(), k.node_id());
+    let _ = core.handle(Event::RemoteTimeout(sign_timeout(&kps[1], &t(&kps[1]))), 0);
+    let mut forged = sign_timeout(&kps[1], &t(&kps[1]));
+    forged.inner.sender = kps[2].node_id();
+    let _ = core.handle(Event::RemoteTimeout(forged), 0);
+    let _ = core.handle(Event::RemoteTimeout(sign_timeout(&kps[3], &t(&kps[3]))), 0);
+    assert_eq!(core.round(), Round(1), "only two valid timeouts");
+    let _ = core.handle(Event::RemoteTimeout(sign_timeout(&kps[2], &t(&kps[2]))), 0);
+    assert_eq!(core.round(), Round(2));
+    let tc = core.high_tc.clone().unwrap();
+    assert_eq!(verify_timeout_cert(&CHAIN, &tc, &vset), Ok(()));
+}
+
+#[test]
+fn a_verified_qc_raises_the_lock_to_its_certified_round() {
+    let (kps, vset) = validators();
+    let mut core = core_as(&vset, 0);
+    let b1 = block_round1(vset.leader(Round(1)), b"payload-1");
+    core.tree_insert_for_test(b1.clone());
+    let out = core.handle(
+        Event::SyncApply {
+            blocks: vec![],
+            commit_qc: qc_over(b1.id(), Round(1), &kps),
+        },
+        0,
+    );
+    assert_eq!(core.safety.preferred_round, Round(1));
+    assert_eq!(
+        persist_snapshot(&out).map(|s| s.preferred_round),
+        Some(Round(1)),
+        "the raised lock is persisted before any dependent output"
+    );
+    // A QC that does not verify moves nothing.
+    let mut forged = qc_over(b1.id(), Round(5), &kps);
+    forged.round = Round(6);
+    let mut out = Vec::new();
+    assert!(!core.process_qc(&forged, &mut out));
+    assert_eq!(core.safety.preferred_round, Round(1));
+}
+
+#[test]
+fn a_round_zero_certificate_other_than_genesis_is_rejected() {
+    let (_kps, vset) = validators();
+    let mut core = core_as(&vset, 0);
+    let mut fake = QuorumCert::genesis();
+    fake.block_id = Hash([3; 32]);
+    let mut out = Vec::new();
+    assert!(!core.process_qc(&fake, &mut out));
+    assert!(core.process_qc(&QuorumCert::genesis(), &mut out));
 }
