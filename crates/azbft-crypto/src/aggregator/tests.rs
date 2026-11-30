@@ -364,3 +364,76 @@ fn timeout_cert_former_skips_foreign_and_malformed_entries() {
     assert_eq!(tc.groups[0].signers.count(), 3);
     assert_eq!(verify_timeout_cert(&CHAIN, &tc, &vset), Ok(()));
 }
+
+#[test]
+fn timeout_cert_with_a_cancelling_pair_of_keys_in_one_group_verifies() {
+    // n = 7: five honest validators and two whose BLS secret keys sum to zero.
+    // The pair reports a genesis high QC that no honest validator signs, so the
+    // pair forms a group of its own whose aggregate key is the identity.
+    let honest: Vec<_> = (0..5u64)
+        .map(|i| TestValidator::from_seed(700 + i))
+        .collect();
+    let a = TestValidator::from_seed(710);
+    let b = crate::test_keys::cancelling_validator(711, &a);
+    let mut all = honest.clone();
+    all.push(a.clone());
+    all.push(b.clone());
+    let vset = validator_set(&all, 1);
+    assert!(
+        verify_vset_pops(&vset),
+        "both cancelling keys carry valid proofs"
+    );
+
+    let block_id = Hash([3; 32]);
+    let digest = vote_digest(&CHAIN, 1, &block_id, Round(3));
+    let high_qc = QuorumCert {
+        block_id,
+        round: Round(3),
+        agg: aggregate(&vset, &votes(&honest, &digest, 5)).unwrap(),
+    };
+    let mut entries = vec![timeout(&a, &info(1, 7, 0)), timeout(&b, &info(1, 7, 0))];
+    entries.extend(honest.iter().take(3).map(|h| timeout(h, &info(1, 7, 3))));
+    let tc = aggregate_timeout_cert(&vset, 1, Round(7), &entries, high_qc).unwrap();
+    assert_eq!(tc.groups.len(), 2);
+    assert_eq!(verify_timeout_cert(&CHAIN, &tc, &vset), Ok(()));
+
+    // The identity group cannot stand in for missing honest signers.
+    let mut short = tc.clone();
+    short.groups[1].signers = vset
+        .bitmap_of([&honest[0].node_id(), &honest[1].node_id()])
+        .unwrap();
+    assert!(verify_timeout_cert(&CHAIN, &short, &vset).is_err());
+}
+
+#[test]
+fn timeout_cert_groups_with_an_equal_rank_are_rejected_as_unsorted() {
+    // Two groups with the same statement: rejected by the strict-sort check
+    // before the signature is ever examined.
+    let (validators, vset) = setup(4);
+    let tc = two_group_tc(&validators, &vset);
+    let mut equal = tc.clone();
+    equal.groups[1].high_qc_round = Round(3);
+    equal.high_qc = qc(&validators, &vset, 1, 3);
+    assert_eq!(
+        verify_timeout_cert(&CHAIN, &equal, &vset),
+        Err(AggError::Malformed("groups not strictly sorted"))
+    );
+}
+
+#[test]
+fn timeout_cert_with_more_groups_than_members_is_rejected_up_front() {
+    let (validators, vset) = setup(4);
+    let tc = two_group_tc(&validators, &vset);
+    let mut many = tc.clone();
+    many.groups = (0..5u64)
+        .map(|r| TcGroup {
+            high_qc_round: Round(r),
+            high_tip_round: Round(0),
+            signers: SignerBitmap::from_indices(4, [r as usize % 4]).unwrap(),
+        })
+        .collect();
+    assert_eq!(
+        verify_timeout_cert(&CHAIN, &many, &vset),
+        Err(AggError::Malformed("group count"))
+    );
+}
