@@ -88,9 +88,11 @@ A consecutive proposal has `block.round = parent_qc.round + 1` and carries no
 TC. A non-consecutive proposal MUST carry a valid TC of the current epoch for
 `block.round - 1`, and its `parent_qc.round` MUST be at least the TC's
 `high_qc.round`, which is the highest `high_qc_round` any of the TC's signers
-signed. Any quorum of timeouts includes an honest validator that voted the
-child of the latest block finalized by a consecutive pair, so this rule keeps a
-proposal after a view change from extending a certificate below that block.
+signed. Safety does not depend on this rule but on the persisted lock: each
+honest validator that voted the consecutive child of a finalized block holds a
+lock at least that block's round, and refuses any proposal whose parent QC is
+lower. This rule serves liveness: a proposal after a view change extends at
+least what the TC's signers reported, which their locks accept.
 
 ## Voting and safety rules
 

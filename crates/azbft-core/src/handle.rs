@@ -313,8 +313,15 @@ impl ConsensusCore {
             }
         }
 
-        // The lock is the highest certified round seen (persisted with the
-        // vote watermark). See `SafetyRules::observe_qc_round`.
+        // The lock is the highest certified round seen, persisted with the vote
+        // watermark together with the QC (and block) that set it. See
+        // `SafetyRules::observe_qc_round` and `SafetySnapshot`.
+        if qc.round > self.safety.preferred_round {
+            self.lock_qc = qc.clone();
+            self.lock_block = self.tree.get(&qc.block_id).cloned();
+        } else if self.lock_block.is_none() && self.lock_qc == *qc {
+            self.lock_block = self.tree.get(&qc.block_id).cloned();
+        }
         self.safety.observe_qc_round(qc.round);
 
         // (2) adopt as high_qc if it is at least as high. `>=` (not `>`) so a
@@ -638,10 +645,13 @@ impl ConsensusCore {
                 return out;
             }
             // The first proposal after a view change must extend a QC at least
-            // as high as every high QC its TC's signers reported. Any quorum of
-            // timeouts includes an honest voter of the latest consecutive pair,
-            // so this keeps a proposal from bypassing a two-chain commit by
-            // extending an older certificate.
+            // as high as every high QC its TC's signers reported. Safety does not
+            // rest on this rule: it rests on the persisted lock (each honest
+            // voter of a block's consecutive child holds a lock at least that
+            // block's round and refuses any lower parent), by induction over
+            // certified rounds. This rule serves liveness: it keeps the proposal
+            // at or above what the signers reported, which is what their locks
+            // accept, so a view change is not spent on a refused proposal.
             if b.parent_qc.round < tc.high_qc.round {
                 return out;
             }
@@ -1186,6 +1196,13 @@ impl ConsensusCore {
                 self.timeouts.insert(round, entries);
                 return out;
             };
+            // Built only from verified timeouts, so this holds by construction;
+            // checked anyway so this node never adopts or relays a certificate
+            // its peers would reject.
+            if verify_timeout_cert(&self.chain, &tc, &self.vset).is_err() {
+                self.timeouts.insert(round, entries);
+                return out;
+            }
             // Keep the proposal parent and the TC's certified high-QC in lockstep.
             if best_high_qc.round >= self.high_qc.round {
                 self.high_qc = best_high_qc;

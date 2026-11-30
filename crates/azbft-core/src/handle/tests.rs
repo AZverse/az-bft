@@ -4744,3 +4744,266 @@ fn a_round_zero_certificate_other_than_genesis_is_rejected() {
     assert!(!core.process_qc(&fake, &mut out));
     assert!(core.process_qc(&QuorumCert::genesis(), &mut out));
 }
+
+// ---- Whole-cluster restart with a lock certificate held only in memory ----
+
+fn consensus_event(message: ConsensusMessage) -> Event {
+    match message {
+        ConsensusMessage::Proposal(p) => Event::Proposal(p),
+        ConsensusMessage::Vote(v) => Event::Vote(v),
+        ConsensusMessage::Timeout(t) => Event::RemoteTimeout(t),
+    }
+}
+
+/// Deliver every message among `cores` (self-delivery included) and answer
+/// payload requests, until no message is left or a bounded number of events
+/// has been handled (a live cluster keeps producing rounds).
+fn pump(cores: &mut [ConsensusCore], initial: Vec<(usize, Vec<Command>)>, now: LogicalTime) {
+    let index_of = |cores: &[ConsensusCore], id: NodeId| cores.iter().position(|c| c.me() == id);
+    let mut queue: std::collections::VecDeque<(usize, Event)> = Default::default();
+    let route = |cores: &mut [ConsensusCore],
+                     queue: &mut std::collections::VecDeque<(usize, Event)>,
+                     from: usize,
+                     cmds: Vec<Command>| {
+        for command in cmds {
+            match command {
+                Command::Broadcast(m) => {
+                    for to in 0..cores.len() {
+                        queue.push_back((to, consensus_event(m.clone())));
+                    }
+                }
+                Command::Send(id, m) => {
+                    if let Some(to) = index_of(cores, id) {
+                        queue.push_back((to, consensus_event(m)));
+                    }
+                }
+                Command::CreatePayload { round, parent } => {
+                    if let Some(context) = cores[from].proposal_build_context(round, &parent, now) {
+                        queue.push_back((
+                            from,
+                            Event::PayloadReady {
+                                context,
+                                payload: vec![round.0 as u8],
+                            },
+                        ));
+                    }
+                }
+                _ => {}
+            }
+        }
+    };
+    for (from, cmds) in initial {
+        route(cores, &mut queue, from, cmds);
+    }
+    let mut events = 0;
+    while let Some((to, event)) = queue.pop_front() {
+        events += 1;
+        if events > 400 {
+            return;
+        }
+        let out = cores[to].handle(event, now);
+        route(cores, &mut queue, to, out);
+    }
+}
+
+/// Every validator persisted `last_voted_round = 5` and a lock on QC4 (over
+/// B4, which extends QC2 through a timeout certificate for round 3); QC5 never
+/// formed and QC4 existed only in memory. The durable tip is B1, committed by
+/// QC2. All four validators restart at once.
+fn whole_cluster_restart(restore_lock: bool) -> Vec<ConsensusCore> {
+    let (kps, vset) = validators();
+    let mk = |round: u64, height: u64, parent_qc: QuorumCert, tag: &[u8]| Block {
+        header_version: BLOCK_HEADER_VERSION_V2,
+        height,
+        timestamp_ms: height * 10,
+        epoch: 0,
+        round: Round(round),
+        parent_qc,
+        payload_hash: blake3_id(&tag.to_vec()),
+        author: vset.leader(Round(round)),
+        reconfig: None,
+    };
+    let b1 = mk(1, 1, QuorumCert::genesis(), b"b1");
+    let qc1 = qc_over(b1.id(), Round(1), &kps);
+    let b2 = mk(2, 2, qc1, b"b2");
+    let qc2 = qc_over(b2.id(), Round(2), &kps);
+    let b4 = mk(4, 3, qc2.clone(), b"b4");
+    let qc4 = qc_over(b4.id(), Round(4), &kps);
+    let durable_tip = CommitCert {
+        block: b1.clone(),
+        child: b2,
+        commit_qc: qc2,
+    };
+    let mut cores: Vec<ConsensusCore> = (0..4)
+        .map(|i| {
+            let mut core = core_restored(&vset, i, Some((Round(5), Round(4))))
+                .with_chain_anchor(ChainAnchorV2::from_block(&b1));
+            core.restore_committed_tip(&durable_tip)
+                .expect("durable tip");
+            if restore_lock {
+                core.restore_lock(&qc4, Some(&b4))
+                    .expect("lock certificate");
+                assert_eq!(core.high_qc().round, Round(4));
+            } else {
+                assert_eq!(core.high_qc().round, Round(2));
+            }
+            core
+        })
+        .collect();
+    let now = 100;
+    let started: Vec<_> = (0..4).map(|i| (i, cores[i].start())).collect();
+    pump(&mut cores, started, now);
+    let round = cores[0].round();
+    let timed_out: Vec<_> = (0..4)
+        .map(|i| (i, cores[i].handle(Event::LocalTimeout(round), now)))
+        .collect();
+    pump(&mut cores, timed_out, now);
+    cores
+}
+
+#[test]
+fn a_whole_cluster_restart_resumes_from_the_persisted_lock_certificate() {
+    let cores = whole_cluster_restart(true);
+    assert!(
+        cores.iter().any(|c| c.high_qc().round >= Round(7)),
+        "a proposal extending QC4 under the round-6 TC is certified"
+    );
+}
+
+#[test]
+fn without_the_persisted_lock_certificate_a_whole_cluster_restart_cannot_progress() {
+    let cores = whole_cluster_restart(false);
+    assert!(
+        cores.iter().all(|c| c.high_qc().round <= Round(2)),
+        "every proposal extends QC2, which every restored lock refuses"
+    );
+}
+
+#[test]
+fn the_lock_certificate_and_its_block_are_persisted_when_the_lock_rises() {
+    let (kps, vset) = validators();
+    let b1 = block_round1(vset.leader(Round(1)), b"payload-1");
+    let qc1 = qc_over(b1.id(), Round(1), &kps);
+    let mut core = core_as(&vset, 0);
+    core.tree_insert_for_test(b1.clone());
+    let out = core.handle(
+        Event::SyncApply {
+            blocks: vec![],
+            commit_qc: qc1.clone(),
+        },
+        0,
+    );
+    let snapshot = persist_snapshot(&out).expect("persisted");
+    assert_eq!(snapshot.preferred_round, Round(1));
+    assert_eq!(snapshot.lock_qc, qc1);
+    assert_eq!(snapshot.lock_block, Some(b1));
+}
+
+#[test]
+fn restore_lock_rejects_a_certificate_above_the_lock_or_that_does_not_verify() {
+    let (kps, vset) = validators();
+    let b1 = block_round1(vset.leader(Round(1)), b"payload-1");
+    let qc1 = qc_over(b1.id(), Round(1), &kps);
+    let mut above = core_restored(&vset, 0, Some((Round(1), Round(0))));
+    assert!(above.restore_lock(&qc1, Some(&b1)).is_err());
+    let mut forged = qc1.clone();
+    forged.round = Round(1);
+    forged.agg.agg_sig[3] ^= 1;
+    let mut core = core_restored(&vset, 0, Some((Round(1), Round(1))));
+    assert!(core.restore_lock(&forged, Some(&b1)).is_err());
+    assert!(core.restore_lock(&qc1, Some(&b1)).is_ok());
+    assert_eq!(core.high_qc(), &qc1);
+    assert!(core.contains_block(&b1.id()));
+    assert_eq!(core.round(), Round(2));
+}
+
+/// Two validators whose BLS secret keys sum to zero time out first, reporting a
+/// genesis high QC no honest validator reports: their group's aggregate key is
+/// the identity. The timeout certificate must still form and verify.
+#[test]
+fn a_cancelling_pair_of_vote_keys_cannot_block_timeout_certificates() {
+    let mut kps: Vec<Kp> = (1..=5u64).map(Kp::from_seed).collect();
+    let a = Kp::from_seed(6);
+    let b = Kp(azbft_crypto::test_keys::cancelling_validator(7, &a.0));
+    kps.push(a.clone());
+    kps.push(b.clone());
+    let vset = ValidatorSet::new_members(kps.iter().map(|k| k.member(1)).collect());
+    assert_eq!(vset.quorum(), 5);
+    let honest = &kps[..5];
+    let mut core = ConsensusCore::with_signer(
+        CHAIN,
+        0,
+        vset.clone(),
+        100,
+        Box::new(TestSigner(honest[0].clone())),
+        Kp::from_seed(999_999).pubkey_bytes(),
+    );
+    assert_eq!(core.signing_blocked(), None);
+    let b1 = block_round1(vset.leader(Round(1)), b"payload-1");
+    core.tree_insert_for_test(b1.clone());
+    let sigs: Vec<(NodeId, Vec<u8>)> = honest
+        .iter()
+        .map(|k| (k.node_id(), k.sign(Domain::Vote, &vd(&b1.id(), Round(1)).0)))
+        .collect();
+    let qc1 = QuorumCert {
+        block_id: b1.id(),
+        round: Round(1),
+        agg: agg_of(&vset, &sigs),
+    };
+    core.advance_round(Round(3), RoundExit::Certified, &mut Vec::new());
+    let mut senders: Vec<(&Kp, QuorumCert)> =
+        vec![(&a, QuorumCert::genesis()), (&b, QuorumCert::genesis())];
+    senders.extend(honest[1..4].iter().map(|k| (k, qc1.clone())));
+    for (k, high_qc) in senders {
+        let t = timeout_msg(0, Round(3), high_qc, k.node_id());
+        let _ = core.handle(Event::RemoteTimeout(sign_timeout(k, &t)), 0);
+    }
+    assert_eq!(core.round(), Round(4), "the timeout certificate formed");
+    let tc = core.high_tc.clone().expect("tc");
+    assert_eq!(tc.groups.len(), 2);
+    assert_eq!(verify_timeout_cert(&CHAIN, &tc, &vset), Ok(()));
+}
+
+/// A timeout whose signed statement reports a lower high-QC round than the QC
+/// it carries is not collected. If it were, the highest carried QC (round 1)
+/// would exceed every reported round (0), no certificate could ever be formed
+/// from the collected set, and the round would never close.
+#[test]
+fn a_timeout_understating_its_carried_qc_is_not_collected_and_cannot_block_the_tc() {
+    let (kps, vset) = validators();
+    let mut core = core_as(&vset, 0);
+    let b1 = block_round1(vset.leader(Round(1)), b"payload-1");
+    core.tree_insert_for_test(b1.clone());
+    let qc1 = qc_over(b1.id(), Round(1), &kps);
+    core.advance_round(Round(3), RoundExit::Certified, &mut Vec::new());
+    for (i, k) in kps.iter().enumerate() {
+        let mut t = timeout_msg(0, Round(3), QuorumCert::genesis(), k.node_id());
+        if i == 2 {
+            t.high_qc = qc1.clone();
+        }
+        let _ = core.handle(Event::RemoteTimeout(sign_timeout(k, &t)), 0);
+    }
+    assert_eq!(
+        core.round(),
+        Round(4),
+        "three consistent timeouts form the TC"
+    );
+    let tc = core.high_tc.clone().unwrap();
+    assert_eq!(tc.max_high_qc_round(), Some(Round(0)));
+    assert_eq!(verify_timeout_cert(&CHAIN, &tc, &vset), Ok(()));
+}
+
+/// A verified QC raises the lock even when its block is not in the tree.
+#[test]
+fn a_verified_qc_for_an_unknown_block_raises_the_lock() {
+    let (kps, vset) = validators();
+    let mut core = core_as(&vset, 0);
+    let unknown = Hash([0x77; 32]);
+    let qc = qc_over(unknown, Round(5), &kps);
+    assert!(!core.contains_block(&unknown));
+    let mut out = Vec::new();
+    assert!(core.process_qc(&qc, &mut out));
+    assert_eq!(core.safety.preferred_round, Round(5));
+    assert_eq!(core.safety_snapshot().lock_qc, qc);
+    assert_eq!(core.safety_snapshot().lock_block, None);
+}

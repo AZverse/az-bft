@@ -162,6 +162,10 @@ pub struct ConsensusCore {
     /// The chain's genesis hash, bound into every vote, timeout, proposal and
     /// reconfiguration signature so none is valid on another chain.
     pub(crate) chain: Hash,
+    /// The verified QC that set `safety.preferred_round` (genesis while 0), and
+    /// the block it certifies when known. Persisted with the watermarks.
+    pub(crate) lock_qc: QuorumCert,
+    pub(crate) lock_block: Option<Block>,
     /// Set when this core must not sign (see [`SigningBlocked`]).
     pub(crate) signing_blocked: Option<SigningBlocked>,
     /// Recently verified QC encodings (`blake3(borsh(qc))`), oldest first, so
@@ -267,6 +271,8 @@ impl ConsensusCore {
             operator_set: OperatorSet::single(operator_pk),
             chain,
             signing_blocked,
+            lock_qc: QuorumCert::genesis(),
+            lock_block: None,
             verified_qcs: std::collections::VecDeque::new(),
             jailed: BTreeMap::new(),
             consumed_evidence: BTreeSet::new(),
@@ -325,8 +331,12 @@ impl ConsensusCore {
             return Err("durable tip recovery requires a fresh block tree");
         }
         self.tree.insert(cert.child.clone());
-        self.high_qc = cert.commit_qc.clone();
-        self.round = Round(next_round);
+        if cert.commit_qc.round >= self.high_qc.round {
+            self.high_qc = cert.commit_qc.clone();
+        }
+        if self.round.0 < next_round {
+            self.round = Round(next_round);
+        }
         Ok(())
     }
 
@@ -355,7 +365,70 @@ impl ConsensusCore {
             epoch: self.epoch,
             last_voted_round: self.safety.last_voted_round,
             preferred_round: self.safety.preferred_round,
+            lock_qc: self.lock_qc.clone(),
+            lock_block: self.lock_block.clone(),
         }
+    }
+
+    /// Restore the persisted lock certificate (and its block) after a restart.
+    ///
+    /// Call after [`restore_committed_tip`](Self::restore_committed_tip), with
+    /// the `lock_qc`/`lock_block` of the same snapshot whose watermarks were
+    /// passed to [`with_signer_restored`](Self::with_signer_restored). The QC
+    /// is verified and must not be above the restored lock; it becomes
+    /// `high_qc` when higher, and the round moves past it. The block is
+    /// installed when it is the block the QC certifies and its parent is known
+    /// (the durable tip or its certified child, or the epoch's genesis QC);
+    /// otherwise only the certificate is restored and the block must be
+    /// recovered from peers. A genesis QC restores nothing.
+    pub fn restore_lock(
+        &mut self,
+        qc: &QuorumCert,
+        block: Option<&Block>,
+    ) -> Result<(), &'static str> {
+        if qc.round.0 == 0 {
+            return Ok(());
+        }
+        if qc.round > self.safety.preferred_round {
+            return Err("lock certificate is above the restored lock");
+        }
+        if !self.qc_verified(qc) {
+            return Err("lock certificate does not verify");
+        }
+        if qc.round > self.high_qc.round {
+            self.high_qc = qc.clone();
+        }
+        let next = qc.round.0.checked_add(1).ok_or("lock round overflow")?;
+        if self.round.0 < next {
+            self.round = Round(next);
+        }
+        if qc.round == self.safety.preferred_round {
+            self.lock_qc = qc.clone();
+        }
+        let Some(block) = block else {
+            return Ok(());
+        };
+        if block.id() != qc.block_id || block.epoch != self.epoch || block.round != qc.round {
+            return Err("lock block is not the certified block");
+        }
+        let parent = if block.parent_qc.round.0 == 0 {
+            Some(self.chain_anchor)
+        } else {
+            self.tree
+                .get(&block.parent_qc.block_id)
+                .map(ChainAnchorV2::from_block)
+        };
+        let Some(parent) = parent else {
+            return Ok(());
+        };
+        if validate_block_header_v2(block, parent, None).is_err() {
+            return Err("lock block header is invalid");
+        }
+        self.tree.insert(block.clone());
+        if self.lock_qc.block_id == block.id() {
+            self.lock_block = Some(block.clone());
+        }
+        Ok(())
     }
 
     // ---- test / inspection accessors ----

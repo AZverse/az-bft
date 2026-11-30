@@ -9,6 +9,8 @@ SafetySnapshot {
     epoch,
     last_voted_round,
     preferred_round,
+    lock_qc,      // the verified QC at preferred_round (genesis while 0)
+    lock_block,   // the block lock_qc certifies, when held
 }
 ```
 
@@ -17,9 +19,17 @@ snapshot epoch matches the initialized epoch. This prevents double voting and
 lock regression across crashes. The Host MUST use an atomic replacement and
 force-to-durable-storage procedure appropriate to its platform.
 
-The block tree and `high_qc` are not part of the minimal safety snapshot. They
-are reconstructed from finalized storage, a verified commit certificate and
-block synchronization. A durable tip restore MUST verify its linked commit
+The lock certificate and its block are restored with `restore_lock`, after the
+durable tip. They are what lets validators make progress after a restart that
+loses every in-memory certificate: without them a validator would report, and
+see proposals extending, only a QC below its own lock, which it refuses. The
+restored QC is verified, becomes `high_qc` when higher, and moves the round past
+it; the block is installed when its parent is known, and otherwise recovered
+from peers.
+
+The rest of the block tree is not part of the snapshot. It is reconstructed
+from finalized storage, a verified commit certificate and block
+synchronization. A durable tip restore MUST verify its linked commit
 certificate before mutating the core.
 
 ## Synchronization

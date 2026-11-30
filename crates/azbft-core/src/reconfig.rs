@@ -706,4 +706,19 @@ mod tests {
         // at k=0 while shifted[0].epoch == 1 ⇒ rejected.
         assert!(!verify_checkpoint(&CHAIN, &cp, &genesis_vset, &shifted));
     }
+
+    #[test]
+    fn checkpoint_rejects_a_genesis_set_without_valid_proofs_of_possession() {
+        // The chain is otherwise valid: the ECCs are signed by the genesis
+        // members' real keys. Only the trust root's proof of possession is bad.
+        let (genesis_vset, chain, cp) = build_chain(1);
+        assert!(verify_checkpoint(&CHAIN, &cp, &genesis_vset, &chain));
+        let mut members = genesis_vset.members().to_vec();
+        members[3].bls_pop = azbft_crypto::bls::BlsSecretKey::from_seed(4_242)
+            .prove_possession()
+            .to_bytes()
+            .to_vec();
+        let bad_root = ValidatorSet::new_members(members);
+        assert!(!verify_checkpoint(&CHAIN, &cp, &bad_root, &chain));
+    }
 }
