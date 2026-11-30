@@ -85,3 +85,26 @@ fn skip_absent_wastes_no_round_when_everyone_is_up() {
         assert!(wasted <= 3, "{schedule:?} wasted {wasted}");
     }
 }
+
+/// Ten validators (two-byte signer bitmaps) with two of them down for the whole
+/// run: every round led by a down validator ends in a BLS timeout certificate,
+/// and the chain still finalizes on the remaining quorum.
+#[test]
+fn ten_validators_with_two_down_finalize_through_bls_timeout_certificates() {
+    let transcript = run_devnet_with_fault(
+        DevnetConfig {
+            validators: 10,
+            blocks: 12,
+            seed: 7,
+        },
+        DevnetFault::UnavailableValidators(vec![2, 7]),
+    )
+    .expect("eight of ten validators recover");
+    assert_eq!(transcript.finalized.len(), 12);
+    assert!(transcript.view_changes > 0);
+    for record in &transcript.finalized {
+        let signers = &record.certificate.commit_qc.agg.signers;
+        assert!(signers.is_canonical_for(10));
+        assert!(signers.count() >= 7);
+    }
+}
