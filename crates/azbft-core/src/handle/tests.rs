@@ -5012,6 +5012,10 @@ fn restart_above_an_uncommitted_lock(
             core.restore_lock(&qc6, lock_block_in_slot.then_some(&b6))
                 .expect("lock certificate");
             assert_eq!(core.high_qc().round, Round(6));
+            // The locked block comes from the slot or, failing that, from the
+            // restored tree.
+            let installed = held[i].contains(&6) || (lock_block_in_slot && held[i].contains(&4));
+            assert_eq!(core.lock_block.is_some(), installed, "validator {i}");
             core
         })
         .collect();
@@ -5040,9 +5044,6 @@ fn a_restart_above_an_uncommitted_lock_resumes_from_the_restored_blocks() {
         cores.iter().any(|c| c.high_qc().round > Round(6)),
         "a proposal extending QC6 is certified"
     );
-    // The lock block came from the restored tree, not from the safety slot.
-    assert!(cores[0].lock_block.is_some());
-    assert!(cores[3].lock_block.is_none());
 }
 
 #[test]
