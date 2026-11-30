@@ -4762,9 +4762,9 @@ fn pump(cores: &mut [ConsensusCore], initial: Vec<(usize, Vec<Command>)>, now: L
     let index_of = |cores: &[ConsensusCore], id: NodeId| cores.iter().position(|c| c.me() == id);
     let mut queue: std::collections::VecDeque<(usize, Event)> = Default::default();
     let route = |cores: &mut [ConsensusCore],
-                     queue: &mut std::collections::VecDeque<(usize, Event)>,
-                     from: usize,
-                     cmds: Vec<Command>| {
+                 queue: &mut std::collections::VecDeque<(usize, Event)>,
+                 from: usize,
+                 cmds: Vec<Command>| {
         for command in cmds {
             match command {
                 Command::Broadcast(m) => {
@@ -4877,6 +4877,163 @@ fn without_the_persisted_lock_certificate_a_whole_cluster_restart_cannot_progres
         cores.iter().all(|c| c.high_qc().round <= Round(2)),
         "every proposal extends QC2, which every restored lock refuses"
     );
+}
+
+/// The durable tip is B1, committed by QC2 over B2. B4 extends QC2 through
+/// a round-3 timeout certificate and is certified by QC4; B6 extends QC4
+/// through a round-5 timeout certificate and is certified by QC6. Nothing
+/// above B1 commits, and every validator persisted `last_voted_round = 6` and
+/// a lock on QC6. All four restart at once; `held[i]` is what validator `i`
+/// restores beyond its durable tip: the uncommitted blocks it kept, or none.
+fn restart_above_an_uncommitted_lock(
+    held: [&[u64]; 4],
+    lock_block_in_slot: bool,
+) -> Vec<ConsensusCore> {
+    let (kps, vset) = validators();
+    let mk = |round: u64, height: u64, parent_qc: QuorumCert, tag: &[u8]| Block {
+        header_version: BLOCK_HEADER_VERSION_V2,
+        height,
+        timestamp_ms: height * 10,
+        epoch: 0,
+        round: Round(round),
+        parent_qc,
+        payload_hash: blake3_id(&tag.to_vec()),
+        author: vset.leader(Round(round)),
+        reconfig: None,
+    };
+    let b1 = mk(1, 1, QuorumCert::genesis(), b"b1");
+    let qc1 = qc_over(b1.id(), Round(1), &kps);
+    let b2 = mk(2, 2, qc1, b"b2");
+    let qc2 = qc_over(b2.id(), Round(2), &kps);
+    let b4 = mk(4, 3, qc2.clone(), b"b4");
+    let qc4 = qc_over(b4.id(), Round(4), &kps);
+    let b6 = mk(6, 4, qc4, b"b6");
+    let qc6 = qc_over(b6.id(), Round(6), &kps);
+    let durable_tip = CommitCert {
+        block: b1.clone(),
+        child: b2,
+        commit_qc: qc2,
+    };
+    let by_round = |round: u64| if round == 4 { &b4 } else { &b6 };
+    let mut cores: Vec<ConsensusCore> = (0..4)
+        .map(|i| {
+            let mut core = core_restored(&vset, i, Some((Round(6), Round(6))))
+                .with_chain_anchor(ChainAnchorV2::from_block(&b1));
+            core.restore_committed_tip(&durable_tip)
+                .expect("durable tip");
+            for round in held[i] {
+                core.restore_uncommitted_block(by_round(*round))
+                    .expect("restored block");
+            }
+            core.restore_lock(&qc6, lock_block_in_slot.then_some(&b6))
+                .expect("lock certificate");
+            assert_eq!(core.high_qc().round, Round(6));
+            core
+        })
+        .collect();
+    let now = 100;
+    let started: Vec<_> = (0..4).map(|i| (i, cores[i].start())).collect();
+    pump(&mut cores, started, now);
+    // Let every round time out a few times, so each validator leads once.
+    for _ in 0..6 {
+        if cores.iter().any(|c| c.high_qc().round > Round(6)) {
+            break;
+        }
+        let round = cores.iter().map(|c| c.round()).max().unwrap();
+        let timed_out: Vec<_> = (0..4)
+            .map(|i| (i, cores[i].handle(Event::LocalTimeout(round), now)))
+            .collect();
+        pump(&mut cores, timed_out, now);
+    }
+    cores
+}
+
+#[test]
+fn a_restart_above_an_uncommitted_lock_resumes_from_the_restored_blocks() {
+    // Validator 3 kept nothing beyond its tip; the other three kept B4 and B6.
+    let cores = restart_above_an_uncommitted_lock([&[4, 6], &[4, 6], &[4, 6], &[]], false);
+    assert!(
+        cores.iter().any(|c| c.high_qc().round > Round(6)),
+        "a proposal extending QC6 is certified"
+    );
+    // The lock block came from the restored tree, not from the safety slot.
+    assert!(cores[0].lock_block.is_some());
+    assert!(cores[3].lock_block.is_none());
+}
+
+#[test]
+fn a_restart_above_an_uncommitted_lock_without_its_blocks_cannot_progress() {
+    // Only the lock certificate (and the locked block itself) survives: B4 is
+    // gone everywhere, so B6 cannot be installed and nothing extends QC6.
+    let cores = restart_above_an_uncommitted_lock([&[], &[], &[], &[]], true);
+    assert!(cores.iter().all(|c| c.high_qc().round == Round(6)));
+    assert!(
+        cores.iter().all(|c| c.round() > Round(8)),
+        "rounds keep timing out"
+    );
+}
+
+#[test]
+fn a_restored_uncommitted_block_needs_a_known_parent_a_valid_header_and_a_verified_certificate() {
+    let (kps, vset) = validators();
+    let b1 = block_round1(vset.leader(Round(1)), b"payload-1");
+    let qc1 = qc_over(b1.id(), Round(1), &kps);
+    let child = |parent_qc: QuorumCert, height: u64| Block {
+        header_version: BLOCK_HEADER_VERSION_V2,
+        height,
+        timestamp_ms: b1.timestamp_ms + 1,
+        epoch: 0,
+        round: Round(2),
+        parent_qc,
+        payload_hash: blake3_id(&b"child".to_vec()),
+        author: vset.leader(Round(2)),
+        reconfig: None,
+    };
+    let mut core = core_as(&vset, 0);
+    assert_eq!(
+        core.restore_uncommitted_block(&child(qc1.clone(), 2)),
+        Err("restored block extends an unknown parent")
+    );
+    core.restore_uncommitted_block(&b1)
+        .expect("extends genesis");
+    assert_eq!(
+        core.restore_uncommitted_block(&child(qc1.clone(), 5)),
+        Err("restored block header is invalid")
+    );
+    let mut forged = qc1.clone();
+    forged.agg = qc_over(b1.id(), Round(5), &kps).agg;
+    assert_eq!(
+        core.restore_uncommitted_block(&child(forged, 2)),
+        Err("restored block parent certificate does not verify")
+    );
+    let mut other_epoch = child(qc1.clone(), 2);
+    other_epoch.epoch = 1;
+    assert_eq!(
+        core.restore_uncommitted_block(&other_epoch),
+        Err("restored block is not in the active epoch")
+    );
+    let good = child(qc1, 2);
+    core.restore_uncommitted_block(&good).expect("restored");
+    assert!(core.contains_block(&good.id()));
+    assert_eq!(
+        core.high_qc().round,
+        Round(0),
+        "watermarks are left to restore_lock"
+    );
+}
+
+#[test]
+fn a_lock_certificate_below_the_restored_lock_is_refused() {
+    let (kps, vset) = validators();
+    let b1 = block_round1(vset.leader(Round(1)), b"payload-1");
+    let qc1 = qc_over(b1.id(), Round(1), &kps);
+    let mut core = core_restored(&vset, 0, Some((Round(3), Round(2))));
+    assert_eq!(
+        core.restore_lock(&qc1, Some(&b1)),
+        Err("lock certificate is below the restored lock")
+    );
+    assert_eq!(core.lock_qc, QuorumCert::genesis());
+    assert_eq!(core.high_qc().round, Round(0));
 }
 
 #[test]

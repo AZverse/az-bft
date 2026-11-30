@@ -370,17 +370,65 @@ impl ConsensusCore {
         }
     }
 
+    /// Restore a block above the durable tip that a previous run held in its
+    /// block tree and wrote to durable storage (the host keeps every block it
+    /// votes for, with its uncommitted ancestors, until it is committed).
+    ///
+    /// Call after [`restore_committed_tip`](Self::restore_committed_tip) and
+    /// before [`restore_lock`](Self::restore_lock), parents before children.
+    /// The block must belong to this epoch, extend a block already in the tree
+    /// (or the epoch's genesis QC), carry a header valid for that parent, and a
+    /// parent QC that verifies against this epoch's validator set. Nothing else
+    /// changes: watermarks, `high_qc` and the round are left to `restore_lock`.
+    ///
+    /// Restoring these blocks is what lets a validator build on, and serve to
+    /// peers, the block its persisted lock certifies when no peer still holds
+    /// it in memory, for example after every validator restarted.
+    pub fn restore_uncommitted_block(&mut self, block: &Block) -> Result<(), &'static str> {
+        if block.epoch != self.epoch {
+            return Err("restored block is not in the active epoch");
+        }
+        if self.tree.get(&block.id()).is_some() {
+            return Ok(());
+        }
+        let parent = if block.parent_qc.round.0 == 0 {
+            Some(self.chain_anchor)
+        } else {
+            self.tree
+                .get(&block.parent_qc.block_id)
+                .map(ChainAnchorV2::from_block)
+        };
+        let Some(parent) = parent else {
+            return Err("restored block extends an unknown parent");
+        };
+        if validate_block_header_v2(block, parent, None).is_err() {
+            return Err("restored block header is invalid");
+        }
+        let parent_qc_ok = if block.parent_qc.round.0 == 0 {
+            block.parent_qc == QuorumCert::genesis()
+        } else {
+            self.qc_verified(&block.parent_qc)
+        };
+        if !parent_qc_ok {
+            return Err("restored block parent certificate does not verify");
+        }
+        self.tree.insert(block.clone());
+        Ok(())
+    }
+
     /// Restore the persisted lock certificate (and its block) after a restart.
     ///
-    /// Call after [`restore_committed_tip`](Self::restore_committed_tip), with
-    /// the `lock_qc`/`lock_block` of the same snapshot whose watermarks were
-    /// passed to [`with_signer_restored`](Self::with_signer_restored). The QC
-    /// is verified and must not be above the restored lock; it becomes
-    /// `high_qc` when higher, and the round moves past it. The block is
-    /// installed when it is the block the QC certifies and its parent is known
-    /// (the durable tip or its certified child, or the epoch's genesis QC);
-    /// otherwise only the certificate is restored and the block must be
-    /// recovered from peers. A genesis QC restores nothing.
+    /// Call after [`restore_committed_tip`](Self::restore_committed_tip) and any
+    /// [`restore_uncommitted_block`](Self::restore_uncommitted_block), with the
+    /// `lock_qc`/`lock_block` of the same snapshot whose watermarks were passed
+    /// to [`with_signer_restored`](Self::with_signer_restored). The QC must be
+    /// at the restored lock round (every persisted snapshot carries the
+    /// certificate of its lock round) and verify; it becomes `high_qc` when
+    /// higher, and the round moves past it. The block is taken from `block` or,
+    /// when absent, from the restored tree. It is installed when it is the
+    /// block the QC certifies and its parent is in the tree (or it extends the
+    /// epoch's genesis QC); otherwise only the certificate is restored and the
+    /// block is recovered from peers. A genesis QC restores nothing.
     pub fn restore_lock(
         &mut self,
         qc: &QuorumCert,
@@ -392,6 +440,9 @@ impl ConsensusCore {
         if qc.round > self.safety.preferred_round {
             return Err("lock certificate is above the restored lock");
         }
+        if qc.round < self.safety.preferred_round {
+            return Err("lock certificate is below the restored lock");
+        }
         if !self.qc_verified(qc) {
             return Err("lock certificate does not verify");
         }
@@ -402,32 +453,31 @@ impl ConsensusCore {
         if self.round.0 < next {
             self.round = Round(next);
         }
-        if qc.round == self.safety.preferred_round {
-            self.lock_qc = qc.clone();
-        }
-        let Some(block) = block else {
+        self.lock_qc = qc.clone();
+        let from_tree = self.tree.get(&qc.block_id).cloned();
+        let Some(block) = block.or(from_tree.as_ref()) else {
             return Ok(());
         };
         if block.id() != qc.block_id || block.epoch != self.epoch || block.round != qc.round {
             return Err("lock block is not the certified block");
         }
-        let parent = if block.parent_qc.round.0 == 0 {
-            Some(self.chain_anchor)
-        } else {
-            self.tree
-                .get(&block.parent_qc.block_id)
-                .map(ChainAnchorV2::from_block)
-        };
-        let Some(parent) = parent else {
-            return Ok(());
-        };
-        if validate_block_header_v2(block, parent, None).is_err() {
-            return Err("lock block header is invalid");
+        if from_tree.is_none() {
+            let parent = if block.parent_qc.round.0 == 0 {
+                Some(self.chain_anchor)
+            } else {
+                self.tree
+                    .get(&block.parent_qc.block_id)
+                    .map(ChainAnchorV2::from_block)
+            };
+            let Some(parent) = parent else {
+                return Ok(());
+            };
+            if validate_block_header_v2(block, parent, None).is_err() {
+                return Err("lock block header is invalid");
+            }
+            self.tree.insert(block.clone());
         }
-        self.tree.insert(block.clone());
-        if self.lock_qc.block_id == block.id() {
-            self.lock_block = Some(block.clone());
-        }
+        self.lock_block = Some(block.clone());
         Ok(())
     }
 
