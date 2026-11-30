@@ -12,12 +12,15 @@
 //! commit**, and **no unauthored proposal is ever acted on**. So:
 //!
 //! * proposal author signatures are checked before `on_proposal` does
-//!   anything (`Domain::Proposal` over `borsh(proposal.inner)`);
+//!   anything (`Domain::Proposal` over the chain-bound proposal bytes);
 //! * every QC is signature+quorum verified in `process_qc` before it touches
-//!   `high_qc` / the lock / commits — *except* the genesis QC (`round == 0`,
-//!   empty agg), trusted by convention;
-//! * each incoming vote / timeout signature is checked before it is collected,
-//!   so any QC/TC built from collected material is verified-by-construction.
+//!   `high_qc` / the lock / commits — *except* the exact genesis QC
+//!   (`round == 0`, empty aggregate), trusted by convention;
+//! * a TC is verified in full (grouped aggregate, quorum, and a high QC that
+//!   certifies the highest reported round) before it justifies a proposal;
+//! * incoming vote / timeout signatures may be collected unverified, but only
+//!   verified ones count toward a threshold or enter a certificate, so any
+//!   QC/TC built from collected material is verified-by-construction.
 //!
 //! [`Event`]: crate::event::Event
 //! [`Command`]: crate::command::Command
@@ -280,15 +283,13 @@ impl ConsensusCore {
     /// because the genesis block is not in the tree, commits nothing — it only
     /// (potentially) triggers a round advance.
     pub(crate) fn process_qc(&mut self, qc: &QuorumCert, out: &mut Vec<Command>) -> bool {
-        // (1) verify — genesis exempt. An unverified QC must not influence
-        //     high_qc / the lock / commits, so we bail entirely on failure.
-        //     Dispatch on the QC's OWN agg variant (verify_agg), not this node's
-        //     forming scheme — so a secp QC from a peer verifies on a BLS node
-        //     and vice-versa.
-        // Verify over the vote_digest (block_id + round), NOT the bare block_id:
-        // this is what binds the QC's round into the signature, so a valid QC can
-        // no longer be relabelled to a different round. Returns false on failure
-        // so callers (on_proposal) can refuse to vote on an unverifiable parent.
+        // (1) verify — only the exact genesis QC is exempt. An unverified QC
+        //     must not influence high_qc / the lock / commits, so we bail
+        //     entirely on failure. Verification is over the chain-bound
+        //     vote_digest (chain, epoch, block_id, round), which binds the QC's
+        //     round, so a valid QC cannot be relabelled to a different round.
+        //     Returns false on failure so callers (on_proposal) can refuse to
+        //     vote on an unverifiable parent.
         if qc.round.0 == 0 {
             if *qc != QuorumCert::genesis() {
                 return false;
@@ -551,16 +552,11 @@ impl ConsensusCore {
             }) {
                 return out;
             }
-            // BLS validator adoption: PoP-on-adoption, gated on CONTENT (the next_set carrying
-            // BLS columns), NOT on this node's forming scheme. `verify_vset_pops`
-            // requires a valid proof-of-possession for every member that presents
-            // a BLS key and skips secp-only members (empty BLS column), so this
-            // is a no-op for a secp-only next_set and leaves the secp path
-            // byte-identical — while making the rogue-key defense LOCAL and
-            // independent of the transitive-QC argument: a crafted BLS key can
-            // never enter the fast-aggregate set via reconfig, even if THIS node
-            // happens to form secp. Reject the reconfig if any BLS key lacks a
-            // valid PoP.
+            // Proof of possession on adoption: every member of the next set
+            // must carry a BLS key with a valid proof of possession, so a
+            // crafted key can never enter same-message aggregation through a
+            // reconfiguration. The check is local and independent of the
+            // transitive-QC argument.
             if !azbft_crypto::aggregator::verify_vset_pops(&rc.next_set) {
                 return out;
             }
