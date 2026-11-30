@@ -19,7 +19,8 @@ The public package has no production networking stack, execution client, operato
 ## Components
 
 - `azbft-types`: canonical blocks, votes, quorum certificates, timeout certificates, evidence, reconfiguration, and checkpoint types.
-- `azbft-crypto`: domain-separated secp256k1 and BLS12-381 signing and quorum aggregation.
+- `azbft-crypto`: domain-separated secp256k1 identity signatures and BLS12-381
+  vote signatures, certificate aggregation and verification.
 - `azbft-safety`: deterministic two-chain voting and locking rules.
 - `azbft-core`: sans-I/O consensus state machine expressed as `Event -> Vec<Command>`.
 - `azbft-devnet`: bounded four-validator deterministic execution harness.

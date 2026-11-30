@@ -76,6 +76,5 @@ using jailing MUST replay the necessary finalized history and restore jailed
 state separately until a later checkpoint version carries it.
 
 Consumed-evidence and equivocation retention also require Host persistence and
-replay. Timeout certificates remain secp256k1 even when quorum certificates use
-BLS. These limitations are release-visible and must not be hidden by Host
+replay. These limitations are release-visible and must not be hidden by Host
 integration claims.

@@ -12,6 +12,16 @@ For identical initialized state, event order and logical time, compatible
 implementations MUST produce equivalent state transitions and command order.
 The core performs no file, socket, process, wall-clock or execution-client I/O.
 
+## Initialization
+
+The Host constructs a core with the chain's 32-byte genesis hash, the epoch,
+its validator set and a `Signer`. The genesis hash is bound into every vote,
+timeout, proposal and operator-reconfiguration signature. The `Signer` holds the
+validator's secp256k1 identity key and its BLS12-381 vote key; the Host MUST
+apply `verify_vset_pops` to every validator set it adopts, and a core whose set
+fails that check, or whose vote key differs from its registered key, emits no
+signed output.
+
 ## Events
 
 The Host may deliver:

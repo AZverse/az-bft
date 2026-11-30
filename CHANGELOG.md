@@ -5,7 +5,40 @@ Semantic Versioning for source releases, including prerelease identifiers.
 
 ## [Unreleased]
 
+### Changed (wire format; requires a new genesis)
+
+- Every certificate is a BLS12-381 aggregate over a signer bitmap of validator
+  indices; the secp256k1 aggregate (`AggSig::Secp`) and the `AggSig` enum are
+  removed, as is `AggScheme`. Every validator-set member must carry a BLS key
+  with a valid proof of possession (`verify_vset_pops` no longer skips members
+  without one).
+- Timeouts are signed with the BLS vote key over
+  `TimeoutInfo { epoch, round, high_qc_round, high_tip_round }`
+  (`high_tip_round` reserved, 0). A `TimeoutCert` groups its signers by signed
+  statement, carries one aggregate, and its `high_qc` must certify the highest
+  reported round.
+- A proposal justified by a timeout certificate must extend a QC whose round is
+  at least the certificate's highest reported high-QC round.
+- Vote, timeout, proposal and operator-reconfiguration signatures bind the
+  chain's genesis hash. `ConsensusCore::with_signer*` and the standalone
+  verifiers (`verify_commit_cert`, `verify_checkpoint`,
+  `verify_equivocation_proof`, `verify_reconfig_authorized`, ...) take it.
+- The persisted lock (`preferred_round`) is the highest round of a verified QC
+  (was the parent round of the highest certified block).
+- `Signer` gains `sign_bls(domain, msg)` and `bls_public_key()` (replacing
+  `sign_bls_vote`). A core whose validator set fails the proof-of-possession
+  check, or whose vote key is not its registered key, emits no signed output
+  (`ConsensusCore::signing_blocked`).
+- Vote and timeout signatures are verified optimistically in batches when a
+  threshold decision depends on them; invalid signatures are dropped.
+- Devnet transcripts carry the chain hash (transcript version 2).
+
 ### Added
+
+- `azbft_crypto::bls::{aggregate_verify_distinct, verify_batch_same_message}`,
+  `azbft_crypto::aggregator::{aggregate, aggregate_timeout_cert,
+  verify_timeout_cert}` and test identities in `azbft_crypto::test_keys`
+  (`insecure-test-keys`).
 
 - Execution-owned validator sets. After
   `ConsensusCore::set_execution_reconfig_from(h)`, a reconfiguration in a block

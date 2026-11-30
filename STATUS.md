@@ -15,9 +15,11 @@ reproducible consensus demonstrations.
   checkpoint data structures.
 - Deterministic safety, pacemaker, commit, recovery, and reconfiguration state
   transitions.
-- secp256k1 signing for consensus messages and certificates.
-- BLS12-381 aggregate signatures for QCs, including proof-of-possession checks
-  when BLS validator keys are adopted.
+- secp256k1 identity-key signatures for proposals.
+- BLS12-381 vote-key signatures for votes and timeouts, and BLS aggregate
+  certificates (QCs, TCs, application-hash certificates) over signer bitmaps,
+  with a proof of possession required for every validator key.
+- Every consensus signature is bound to the chain's genesis hash.
 - A deterministic four-validator devnet with test-only identities.
 - Offline transcript verification and inspection.
 
@@ -42,8 +44,6 @@ host effect as a no-op.
   replay finalized evidence before voting after checkpoint adoption so an
   already punished equivocation cannot be reused. A later checkpoint version
   will carry this replay-protection state explicitly.
-- Timeout votes and timeout certificates use secp256k1 even when the network
-  forms quorum certificates with BLS.
 - Production networking and node admission are outside this repository.
 - Deterministic seed-derived keys are test/devnet facilities and must never be
   used for validator, operator, or other production identities.

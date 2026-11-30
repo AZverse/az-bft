@@ -85,8 +85,12 @@ A receiver MUST reject a proposal when any of these checks fails:
 8. the local safety rules permit a vote.
 
 A consecutive proposal has `block.round = parent_qc.round + 1` and carries no
-TC. A non-consecutive proposal MUST carry a valid TC for `block.round - 1` and
-MUST extend the `(round, block_id)` of that TC's highest QC.
+TC. A non-consecutive proposal MUST carry a valid TC of the current epoch for
+`block.round - 1`, and its `parent_qc.round` MUST be at least the TC's
+`high_qc.round`, which is the highest `high_qc_round` any of the TC's signers
+signed. Any quorum of timeouts includes an honest validator that voted the
+child of the latest block finalized by a consecutive pair, so this rule keeps a
+proposal after a view change from extending a certificate below that block.
 
 ## Voting and safety rules
 
@@ -98,15 +102,16 @@ block.round > last_voted_round
 block.parent_qc.round >= preferred_round
 ```
 
-Before emitting the vote, the core advances `last_voted_round` and emits the
-new safety snapshot for durable persistence.
+`preferred_round` (the lock) is the highest round of any verified QC the
+validator has processed. Before emitting the vote, the core advances
+`last_voted_round` and emits the new safety snapshot for durable persistence.
 
 The vote is sent to the leader of `block.round + 1` extending this block, and
 also to the block's author when that is a different validator. Any validator
 that collects a quorum of votes forms the QC. If the next leader is down, the
 author still certifies its block and carries the QC as `high_qc` in its timeout,
-so the timeout certificate extends the block instead of discarding it. Processing a certified block
-raises `preferred_round` monotonically to at least the parent-QC round.
+so the timeout certificate extends the block instead of discarding it. Processing
+a verified QC raises `preferred_round` monotonically to that QC's round.
 
 A local timeout also advances `last_voted_round` to the timed-out round before
 the timeout message is emitted. An honest validator therefore does not both
@@ -114,15 +119,17 @@ time out and later vote in that same round.
 
 ## Quorum certificates
 
-A QC contains `block_id`, `round` and an aggregate of quorum vote signatures.
-The signed vote digest binds both `block_id` and `round`; relabelling a QC to a
-different round invalidates it.
+A QC contains `block_id`, `round` and a BLS12-381 aggregate of quorum vote
+signatures over a signer bitmap. The signed vote digest binds the genesis hash,
+the epoch, `block_id` and `round`; relabelling a QC to a different round
+invalidates it. Every member of a validator set MUST carry a BLS key with a
+valid proof of possession; a core initialized over a set that does not, or
+whose vote key is not its registered key, emits no vote, timeout or proposal.
 
-QC formation may use sorted secp256k1 signatures or a BLS12-381 aggregate plus
-a sorted signer set. Verification dispatches from the certificate's encoded
-signature variant, so historical certificates remain verifiable after a
-forming-scheme change. A validator set carrying BLS keys MUST provide a valid
-proof of possession for each such key before adoption.
+Collectors may verify vote and timeout signatures optimistically: collected
+signatures are verified together when their stake reaches a threshold, and
+invalid ones are dropped. Only verified signatures count toward a threshold or
+enter a certificate.
 
 A verified QC may update `high_qc`, raise the safety lock, finalize blocks and
 advance the local round to at least `qc.round + 1`. An unverified QC MUST have no
@@ -145,8 +152,10 @@ an AZBFT finality decision.
 
 ## Timeout and view change
 
-On local timeout the validator signs `(epoch, round)` in the timeout domain,
-includes its `high_qc`, broadcasts the timeout, and backs off the next timer
+On local timeout the validator signs, with its BLS vote key,
+`TimeoutInfo { epoch, round, high_qc_round = high_qc.round, high_tip_round = 0 }`
+in the timeout domain, includes its `high_qc`, broadcasts the timeout, and backs
+off the next timer
 exponentially. The first timeout after a certified round leaves the timer at
 base; each further consecutive timeout doubles it. The backoff resets only on a
 certified round — one carried by a QC. Leaving a round by timeout certificate is
@@ -158,13 +167,14 @@ The first timeout is left unbacked because one crashed validator expires its
 own round on every pass of the round-robin schedule, and that round must run on
 the base timer.
 
-Verified timeouts are deduplicated by sender and weighted by stake. Weight
-exceeding the maximum Byzantine weight causes an honest validator that is
-behind that future round to relay its own timeout after persisting its voting
-watermark. Quorum timeout weight forms a TC. The TC selects the highest carried
-QC, advances to the next round and justifies the next non-consecutive proposal.
-
-Timeout votes and TCs use secp256k1 in this alpha even when QCs use BLS.
+A timeout is collected only when its statement matches its carried QC
+(`high_qc_round = high_qc.round < round`). Verified timeouts are deduplicated
+by sender and weighted by stake. Weight exceeding the maximum Byzantine weight
+causes an honest validator that is behind that future round to relay its own
+timeout after persisting its voting watermark. Quorum timeout weight forms a
+TC: signers are grouped by signed statement, one aggregate covers all groups,
+and the TC carries the highest reported QC. It advances to the next round and
+justifies the next non-consecutive proposal.
 
 ## Epoch boundary
 
