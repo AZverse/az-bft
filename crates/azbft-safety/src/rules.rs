@@ -21,12 +21,54 @@ impl Default for SafetyRules {
 impl SafetyRules {
     /// Rule 1 (voting): vote iff round-monotone AND extends at least the locked round.
     pub fn make_vote(&mut self, b: &Block, voter: NodeId) -> Option<Vote> {
+        self.make_vote_justified(b, voter, None)
+    }
+
+    /// Rule 1 with the timeout-certificate clause.
+    ///
+    /// `tc_high_qc_round` is `Some(h)` when `b` follows a verified timeout
+    /// certificate for round `b.round - 1` whose signers' highest reported
+    /// high-QC round is `h`, and `b.parent_qc.round >= h` was checked. Such a
+    /// block is voted even when its parent is below the lock. Otherwise the
+    /// parent must be at least the locked round.
+    ///
+    /// Safety. Let block `B` at round `k` be committed: `QC_k` certifies `B`
+    /// and `QC_{k+1}` certifies its child `C` at round `k + 1`. Every honest
+    /// voter of `C` processed `QC_k` before voting, so it holds a high QC of
+    /// round at least `k` from then on (its persisted lock certificate carries
+    /// it across a restart), and it reports that round, signed, in every later
+    /// timeout. At least `f + 1` honest validators voted `C`. Any timeout
+    /// certificate for a round above `k + 1` has `2f + 1` signers, so one of
+    /// those honest voters signed it and its highest reported round is at least
+    /// `k`; a block justified by it extends a QC of round at least `k`. A block
+    /// at round `k + 2` or later justified by its parent instead (consecutive
+    /// rounds) extends a QC of round at least `k + 1`. By induction over rounds,
+    /// every QC above round `k + 1` certifies a descendant of `B`. Honest votes
+    /// under this rule are a subset of those allowed by the two-chain rule of
+    /// Jolteon (vote on a consecutive parent, or on a timeout certificate with
+    /// the parent at least its highest reported round): the lock only removes
+    /// votes for consecutive proposals. The remaining ingredients of that proof
+    /// hold here: one vote per round (`last_voted_round`), no vote in a round
+    /// after timing out in it (`mark_timeout`), and authenticated reported
+    /// rounds (each timeout signature covers its signer's high-QC round).
+    ///
+    /// Liveness. Without the clause, a validator that learns a certificate for
+    /// round `r` only after the others timed out of `r` would refuse the
+    /// round `r + 1` proposal extending round `r - 1`, although the timeout
+    /// certificate shows no honest signer had seen round `r` certified.
+    pub fn make_vote_justified(
+        &mut self,
+        b: &Block,
+        voter: NodeId,
+        tc_high_qc_round: Option<Round>,
+    ) -> Option<Vote> {
         if b.round <= self.last_voted_round {
             return None;
         } // ① monotone
-        if b.parent_qc.round < self.preferred_round {
+        let tc_justified = tc_high_qc_round.is_some_and(|h| b.parent_qc.round >= h);
+        if b.parent_qc.round < self.preferred_round && !tc_justified {
             return None;
-        } // ② lock
+        } // ② lock, or a timeout certificate the parent reaches
         self.last_voted_round = b.round;
         Some(Vote {
             epoch: b.epoch,

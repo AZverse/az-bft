@@ -4299,6 +4299,7 @@ struct CommittedPrefix {
     b2: Block,
     qc1: QuorumCert,
     qc2: QuorumCert,
+    qc3: QuorumCert,
     replica: ConsensusCore,
 }
 
@@ -4357,6 +4358,7 @@ fn committed_prefix() -> CommittedPrefix {
         b2,
         qc1,
         qc2,
+        qc3,
         replica,
     }
 }
@@ -4483,6 +4485,66 @@ fn tc_rule_rejects_extending_below_the_reported_high_qc_without_a_lock() {
     let (sibling, proposal) = round5_proposal(&p, &p.qc1, reported_qc1);
     let out = make_lagging().handle(Event::Proposal(proposal), 100);
     assert!(voted_for(&out, &sibling), "positive control");
+}
+
+/// A validator that learns QC3 only after the others timed out of round 4
+/// (their timeouts report QC2) still votes the round-5 proposal extending QC2
+/// under that timeout certificate, although its lock is now round 3. A
+/// proposal on consecutive rounds gets no such exception.
+#[test]
+fn a_late_certificate_above_the_timeout_certificate_does_not_block_its_proposal() {
+    let p = committed_prefix();
+    let reported_qc2 = tc_from(&p.kps, &p.vset, 0, Round(4), &p.qc2, 3);
+    let late = || {
+        let mut replica = committed_prefix().replica;
+        let mut out = Vec::new();
+        assert!(replica.process_qc(&p.qc3, &mut out));
+        assert_eq!(replica.safety.preferred_round, Round(3));
+        replica
+    };
+    let (child, proposal) = round5_proposal(&p, &p.qc2, reported_qc2.clone());
+    let out = late().handle(Event::Proposal(proposal), 100);
+    assert!(
+        voted_for(&out, &child),
+        "the certificate justifies the parent"
+    );
+
+    // The certificate must still reach the parent: signers that reported QC2
+    // cannot justify extending QC1.
+    let (sibling, proposal) = round5_proposal(&p, &p.qc1, reported_qc2);
+    let out = late().handle(Event::Proposal(proposal), 100);
+    assert!(!voted_for(&out, &sibling));
+}
+
+/// Below the lock, only a timeout certificate whose highest reported round
+/// the parent reaches justifies a vote.
+#[test]
+fn below_the_lock_only_a_reached_timeout_certificate_justifies_a_vote() {
+    let p = committed_prefix();
+    let mut rules = azbft_safety::SafetyRules {
+        last_voted_round: Round(4),
+        preferred_round: Round(3),
+    };
+    let block = Block {
+        header_version: BLOCK_HEADER_VERSION_V2,
+        height: 3,
+        timestamp_ms: 30,
+        epoch: 0,
+        round: Round(5),
+        parent_qc: p.qc2.clone(),
+        payload_hash: blake3_id(&b"x".to_vec()),
+        author: p.vset.leader(Round(5)),
+        reconfig: None,
+    };
+    assert!(rules
+        .make_vote_justified(&block, p.kps[0].node_id(), None)
+        .is_none());
+    assert!(rules
+        .make_vote_justified(&block, p.kps[0].node_id(), Some(Round(3)))
+        .is_none());
+    assert!(rules
+        .make_vote_justified(&block, p.kps[0].node_id(), Some(Round(2)))
+        .is_some());
 }
 
 // ---- BLS-only signing, chain binding and optimistic batch verification ----
@@ -4810,7 +4872,7 @@ fn pump(cores: &mut [ConsensusCore], initial: Vec<(usize, Vec<Command>)>, now: L
 /// B4, which extends QC2 through a timeout certificate for round 3); QC5 never
 /// formed and QC4 existed only in memory. The durable tip is B1, committed by
 /// QC2. All four validators restart at once.
-fn whole_cluster_restart(restore_lock: bool) -> Vec<ConsensusCore> {
+fn whole_cluster_restart(restore_lock: bool) -> (Vec<ConsensusCore>, Hash) {
     let (kps, vset) = validators();
     let mk = |round: u64, height: u64, parent_qc: QuorumCert, tag: &[u8]| Block {
         header_version: BLOCK_HEADER_VERSION_V2,
@@ -4858,25 +4920,47 @@ fn whole_cluster_restart(restore_lock: bool) -> Vec<ConsensusCore> {
         .map(|i| (i, cores[i].handle(Event::LocalTimeout(round), now)))
         .collect();
     pump(&mut cores, timed_out, now);
-    cores
+    (cores, b4.id())
+}
+
+/// The first block above `round` on the chain of the highest QC any core
+/// holds: walk back from that QC's block to the block whose parent is at or
+/// below `round`.
+fn first_certified_above(cores: &[ConsensusCore], round: Round) -> Option<Block> {
+    let core = cores.iter().max_by_key(|c| c.high_qc().round)?;
+    let mut block = core.high_qc_block()?;
+    if block.round <= round {
+        return None;
+    }
+    while block.parent_qc.round > round {
+        block = core.tree.get(&block.parent_qc.block_id)?.clone();
+    }
+    Some(block)
 }
 
 #[test]
 fn a_whole_cluster_restart_resumes_from_the_persisted_lock_certificate() {
-    let cores = whole_cluster_restart(true);
-    assert!(
-        cores.iter().any(|c| c.high_qc().round >= Round(7)),
-        "a proposal extending QC4 under the round-6 TC is certified"
+    let (cores, b4) = whole_cluster_restart(true);
+    let extended =
+        first_certified_above(&cores, Round(4)).expect("a block extending QC4 is certified");
+    assert_eq!(
+        extended.parent_qc.block_id, b4,
+        "it extends the locked block"
     );
 }
 
+/// With the watermarks alone, every timeout reports QC2, and the timeout
+/// certificate justifies a proposal extending QC2 despite the round-4 lock:
+/// the cluster progresses, but on a sibling of B4. Only the persisted lock
+/// certificate carries B4 forward, which is what keeps a block that had been
+/// committed through its child on every later chain.
 #[test]
-fn without_the_persisted_lock_certificate_a_whole_cluster_restart_cannot_progress() {
-    let cores = whole_cluster_restart(false);
-    assert!(
-        cores.iter().all(|c| c.high_qc().round <= Round(2)),
-        "every proposal extends QC2, which every restored lock refuses"
-    );
+fn without_the_persisted_lock_certificate_a_restart_abandons_the_locked_block() {
+    let (cores, b4) = whole_cluster_restart(false);
+    let extended =
+        first_certified_above(&cores, Round(4)).expect("a block above round 4 is certified");
+    assert_ne!(extended.parent_qc.block_id, b4);
+    assert_eq!(extended.parent_qc.round, Round(2));
 }
 
 /// The durable tip is B1, committed by QC2 over B2. B4 extends QC2 through

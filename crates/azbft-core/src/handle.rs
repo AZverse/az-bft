@@ -623,12 +623,13 @@ impl ConsensusCore {
         // by a valid TC for round-1. Without this a Byzantine leader could propose
         // at an arbitrary future round, forcing honest nodes to jump
         // last_voted_round and stalling the view (censorship griefing).
-        if b.parent_qc.round.0 + 1 == b.round.0 {
+        let tc_high_qc_round = if b.parent_qc.round.0 + 1 == b.round.0 {
             // Consecutive: parent_qc directly justifies the round; a consecutive
             // proposal carries no TC (matches the local proposal builder).
             if prop.last_round_tc.is_some() {
                 return out;
             }
+            None
         } else {
             // Non-consecutive: the round can only have advanced via timeout, so a
             // TC proving a quorum timed out `b.round - 1` is required.
@@ -645,17 +646,17 @@ impl ConsensusCore {
                 return out;
             }
             // The first proposal after a view change must extend a QC at least
-            // as high as every high QC its TC's signers reported. Safety does not
-            // rest on this rule: it rests on the persisted lock (each honest
-            // voter of a block's consecutive child holds a lock at least that
-            // block's round and refuses any lower parent), by induction over
-            // certified rounds. This rule serves liveness: it keeps the proposal
-            // at or above what the signers reported, which is what their locks
-            // accept, so a view change is not spent on a refused proposal.
+            // as high as every high QC its TC's signers reported. With the vote
+            // clause of `make_vote_justified` this is the safety rule for such
+            // a proposal: one honest signer of any later TC voted the child of
+            // a committed block and reports at least its round (see that
+            // function for the argument). Such a proposal is then voted even by
+            // a validator whose lock is above its parent.
             if b.parent_qc.round < tc.high_qc.round {
                 return out;
             }
-        }
+            Some(tc.high_qc.round)
+        };
 
         // Epoch-boundary gate: the adjacent child at R0+1 remains the preferred
         // commit vehicle. If it times out, later rounds may progress only by
@@ -673,8 +674,12 @@ impl ConsensusCore {
             }
         }
 
-        // Rule 1: may we vote? (round-monotone AND extends the lock.)
-        if let Some(vote) = self.safety.make_vote(&b, self.me) {
+        // Rule 1: may we vote? (round-monotone AND extends the lock, or the
+        // timeout certificate justifying the round; see make_vote_justified.)
+        if let Some(vote) = self
+            .safety
+            .make_vote_justified(&b, self.me, tc_high_qc_round)
+        {
             // Re-arm our own timer for this block's round.
             out.push(Command::SetTimer(
                 b.round,
