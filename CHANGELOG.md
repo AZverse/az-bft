@@ -40,11 +40,24 @@ Semantic Versioning for source releases, including prerelease identifiers.
   the watermarks and restore them with `ConsensusCore::restore_lock` after
   `restore_committed_tip`, so validators can make progress after a restart that
   loses every in-memory certificate. `restore_committed_tip` no longer lowers a
-  higher `high_qc` or round.
+  higher `high_qc` or round. `restore_lock` refuses a certificate below the
+  restored lock round and takes the locked block from the restored tree when
+  the snapshot does not carry it.
+- A proposal justified by a timeout certificate is voted when its parent QC
+  reaches the certificate's highest reported round, even below the voter's
+  lock.
+- `verify_vset_pops` also requires the members' BLS keys to be distinct.
+- `verify_batch_same_message` weights each entry with a 64-bit scalar derived
+  from the message and all entries, and group-checks each signature.
+- `verify_app_hash_cert_v1` takes an `AppHashCertScope` (chain id, genesis
+  hash, epoch) and checks the statement against it.
 - `AppHashStatementV1` binds the chain's genesis hash (`genesis_hash`).
 - Devnet transcripts carry the chain hash (transcript version 2).
 
 ### Added
+
+- `ConsensusCore::restore_uncommitted_block` and
+  `azbft_safety::SafetyRules::make_vote_justified`.
 
 - `azbft_crypto::bls::{aggregate_verify_distinct, verify_batch_same_message}`,
   `azbft_crypto::aggregator::{aggregate, aggregate_timeout_cert,

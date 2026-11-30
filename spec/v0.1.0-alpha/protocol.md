@@ -88,11 +88,12 @@ A consecutive proposal has `block.round = parent_qc.round + 1` and carries no
 TC. A non-consecutive proposal MUST carry a valid TC of the current epoch for
 `block.round - 1`, and its `parent_qc.round` MUST be at least the TC's
 `high_qc.round`, which is the highest `high_qc_round` any of the TC's signers
-signed. Safety does not depend on this rule but on the persisted lock: each
-honest validator that voted the consecutive child of a finalized block holds a
-lock at least that block's round, and refuses any proposal whose parent QC is
-lower. This rule serves liveness: a proposal after a view change extends at
-least what the TC's signers reported, which their locks accept.
+signed. This is the safety rule for a non-consecutive proposal: every honest
+validator that voted the consecutive child of a finalized block holds a QC at
+least that block's round from then on (its persisted lock certificate carries
+it across restarts) and reports it, signed, in its timeouts; any TC has an
+honest signer among those voters, so a TC-justified proposal extends a QC at
+least the finalized block's round.
 
 ## Voting and safety rules
 
@@ -101,11 +102,15 @@ when:
 
 ```text
 block.round > last_voted_round
-block.parent_qc.round >= preferred_round
+and (block.parent_qc.round >= preferred_round
+     or the proposal is TC-justified and block.parent_qc.round >= tc.high_qc.round)
 ```
 
 `preferred_round` (the lock) is the highest round of any verified QC the
-validator has processed. Before emitting the vote, the core advances
+validator has processed. The second clause lets a validator that learned a
+round's QC only after the others timed out of that round vote the next
+proposal; votes under these rules are a subset of those allowed by Jolteon's
+two-chain voting rule. Before emitting the vote, the core advances
 `last_voted_round` and emits the new safety snapshot for durable persistence.
 
 The vote is sent to the leader of `block.round + 1` extending this block, and

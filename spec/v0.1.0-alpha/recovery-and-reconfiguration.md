@@ -20,16 +20,24 @@ lock regression across crashes. The Host MUST use an atomic replacement and
 force-to-durable-storage procedure appropriate to its platform.
 
 The lock certificate and its block are restored with `restore_lock`, after the
-durable tip. They are what lets validators make progress after a restart that
-loses every in-memory certificate: without them a validator would report, and
-see proposals extending, only a QC below its own lock, which it refuses. The
-restored QC is verified, becomes `high_qc` when higher, and moves the round past
-it; the block is installed when its parent is known, and otherwise recovered
-from peers.
+durable tip. The certificate is what keeps every validator that voted the
+child of a finalized block reporting at least that block's round after a
+restart. The restored QC must be at the restored lock round and verify; it
+becomes `high_qc` when higher and moves the round past it. Its block is taken
+from the snapshot or from the restored tree, and is installed when its parent
+is known.
 
-The rest of the block tree is not part of the snapshot. It is reconstructed
-from finalized storage, a verified commit certificate and block
-synchronization. A durable tip restore MUST verify its linked commit
+A Host SHOULD durably keep every block it votes for, with its uncommitted
+ancestors and their bodies, before the vote leaves, until the block is
+finalized, and hand those blocks back with `restore_uncommitted_block` (parents
+first) between `restore_committed_tip` and `restore_lock`. Otherwise, when the
+lock certifies a block more than one block above the durable tip and every
+validator restarts, no validator holds the blocks needed to extend the lock.
+Every certified block has at least `f + 1` honest voters, so with this rule at
+least that many validators restore it and serve it to the others.
+
+The rest of the block tree is reconstructed from finalized storage, a verified
+commit certificate and block synchronization. A durable tip restore MUST verify its linked commit
 certificate before mutating the core.
 
 ## Synchronization
