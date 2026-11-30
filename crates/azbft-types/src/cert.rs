@@ -1,71 +1,117 @@
-use crate::ids::{Hash, NodeId, Round};
+use crate::ids::{Hash, Round};
 use borsh::{BorshDeserialize, BorshSerialize};
 
-/// A BLS aggregate signature carried by a QC/cert.
+/// Compressed length of a BLS12-381 min-pk signature (G2).
+pub const BLS_SIGNATURE_BYTES: usize = 96;
+
+/// The set of contributing validators, as a bitmap over the indices of the
+/// epoch's validator set (members sorted by `NodeId`). Bit `i` is bit `i % 8`
+/// of byte `i / 8`.
 ///
-/// `agg_sig` is a single fixed-length (96-byte, min-pk G2 compressed) aggregate
-/// of the per-validator vote signatures; `signers` lists exactly which
-/// validators contributed, **sorted ascending by `NodeId` and deduplicated**.
-/// The verifier re-derives each signer's BLS public key from the validator set
-/// and runs a single fast-aggregate-verify.
+/// Canonical form (load-bearing, because certificates are hashed into
+/// `Block::id()`): exactly `ceil(n / 8)` bytes for a set of `n` members, and no
+/// bit at or above `n` set. Verifiers reject any other encoding, so one signer
+/// set has exactly one byte representation.
+#[derive(
+    Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, BorshSerialize, BorshDeserialize,
+)]
+pub struct SignerBitmap(Vec<u8>);
+
+impl SignerBitmap {
+    /// An all-zero bitmap sized for a set of `n` members.
+    pub fn zeros(n: usize) -> Self {
+        Self(vec![0; n.div_ceil(8)])
+    }
+
+    /// Wraps raw bytes without validation; see [`is_canonical_for`](Self::is_canonical_for).
+    pub fn from_bytes(bytes: Vec<u8>) -> Self {
+        Self(bytes)
+    }
+
+    /// Builds a canonical bitmap for `n` members. `None` if an index is out of range.
+    pub fn from_indices(n: usize, indices: impl IntoIterator<Item = usize>) -> Option<Self> {
+        let mut bitmap = Self::zeros(n);
+        for index in indices {
+            if index >= n {
+                return None;
+            }
+            bitmap.0[index / 8] |= 1 << (index % 8);
+        }
+        Some(bitmap)
+    }
+
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+
+    pub fn contains(&self, index: usize) -> bool {
+        self.0
+            .get(index / 8)
+            .is_some_and(|byte| byte & (1 << (index % 8)) != 0)
+    }
+
+    /// Set bit indices in ascending order.
+    pub fn indices(&self) -> Vec<usize> {
+        (0..self.0.len() * 8)
+            .filter(|i| self.contains(*i))
+            .collect()
+    }
+
+    pub fn count(&self) -> usize {
+        self.0.iter().map(|byte| byte.count_ones() as usize).sum()
+    }
+
+    /// Whether this is the canonical encoding for a set of `n` members.
+    pub fn is_canonical_for(&self, n: usize) -> bool {
+        if self.0.len() != n.div_ceil(8) {
+            return false;
+        }
+        match self.0.last() {
+            None => true,
+            Some(last) => {
+                let used = n - (self.0.len() - 1) * 8;
+                used == 8 || last >> used == 0
+            }
+        }
+    }
+
+    /// Whether no index is set in both bitmaps.
+    pub fn is_disjoint(&self, other: &SignerBitmap) -> bool {
+        self.0.iter().zip(other.0.iter()).all(|(a, b)| a & b == 0)
+    }
+}
+
+/// A BLS aggregate signature carried by a QC or other certificate.
 ///
-/// Determinism (load-bearing): `signers` MUST be sorted, because this struct is
-/// borsh-serialized into `QuorumCert.agg` → `Block.parent_qc` → `Block::id()`.
-/// Two honest formers that pick the same signer set must produce byte-identical
-/// `AggSig::Bls` or their `Block::id()`s would diverge (a fork). The aggregate
-/// signature itself is order-independent (BLS aggregation is group addition), so
-/// only `signers` ordering needs pinning. Sorting is enforced in
-/// `BlsMultiSig::aggregate` (azbft-crypto).
+/// `agg_sig` is the 96-byte compressed G2 sum of the contributors' signatures
+/// over one message; `signers` is a signer bitmap naming them by validator
+/// index. Verification
+/// derives each signer's public key from the validator set, requires stake
+/// quorum, and runs one fast-aggregate-verify. Every admitted BLS key carries a
+/// verified proof of possession, which is what makes same-message aggregation
+/// sound against rogue keys.
 ///
-/// `azbft-types` deliberately stores only **bytes** here — it does not depend on
-/// `azbft-crypto`/`blst`. All aggregation/verification logic lives in azbft-crypto.
+/// `azbft-types` stores bytes only; aggregation and verification live in
+/// `azbft-crypto`.
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
 pub struct BlsAgg {
-    /// BLS12-381 G2 aggregate signature, fixed 96-byte compressed encoding.
-    pub agg_sig: [u8; 96],
-    /// Contributing signers, sorted ascending by NodeId and deduplicated.
-    pub signers: Vec<NodeId>,
+    pub agg_sig: [u8; BLS_SIGNATURE_BYTES],
+    pub signers: SignerBitmap,
 }
 
-/// Aggregated signature over a quorum of votes.
-///
-/// Two schemes coexist on the wire. Borsh's enum discriminant identifies the
-/// signature variant, so verification dispatches on certificate bytes rather
-/// than the node's QC forming scheme. Historical certificates therefore remain
-/// verifiable after a configuration change.
-///
-/// `Default = Secp(vec![])` is the empty genesis representation used by
-/// `QuorumCert::genesis()`; it does not select the scheme used for new QCs.
-#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
-pub enum AggSig {
-    /// A sorted set of per-validator secp256k1 signatures.
-    Secp(Vec<(NodeId, Vec<u8>)>),
-    /// BLS aggregate: one constant-size signature + the signer set.
-    Bls(BlsAgg),
-}
-
-impl Default for AggSig {
-    fn default() -> Self {
-        AggSig::Secp(Vec::new())
-    }
-}
-
-impl AggSig {
-    /// Construct a secp aggregate from already-collected per-validator sigs.
-    /// (Convenience for the secp path; the bytes are NOT sorted here — callers
-    /// that need determinism go through `SecpMultiSig::aggregate`.)
-    pub fn secp(sigs: Vec<(NodeId, Vec<u8>)>) -> Self {
-        AggSig::Secp(sigs)
-    }
-
-    /// The validators named as signers, in encoded order. Says nothing about
-    /// whether the aggregate verifies: callers that act on it use a QC that was
-    /// verified when it entered the block tree.
-    pub fn signers(&self) -> Vec<NodeId> {
-        match self {
-            AggSig::Secp(sigs) => sigs.iter().map(|(n, _)| *n).collect(),
-            AggSig::Bls(agg) => agg.signers.clone(),
+impl BlsAgg {
+    /// The empty aggregate used only by the genesis QC.
+    pub fn empty() -> Self {
+        Self {
+            agg_sig: [0; BLS_SIGNATURE_BYTES],
+            signers: SignerBitmap::default(),
         }
+    }
+}
+
+impl Default for BlsAgg {
+    fn default() -> Self {
+        Self::empty()
     }
 }
 
@@ -73,23 +119,72 @@ impl AggSig {
 pub struct QuorumCert {
     pub block_id: Hash,
     pub round: Round,
-    pub agg: AggSig,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
-pub struct TimeoutCert {
-    pub round: Round,
-    pub agg: AggSig,
-    pub high_qc: QuorumCert,
+    pub agg: BlsAgg,
 }
 
 impl QuorumCert {
-    /// Genesis QC: round 0, empty agg.
+    /// Genesis QC: round 0, empty aggregate. Trusted by convention.
     pub fn genesis() -> Self {
         Self {
             block_id: Hash::default(),
             round: Round(0),
-            agg: AggSig::default(),
+            agg: BlsAgg::empty(),
+        }
+    }
+}
+
+/// What a validator signs when it times out a round.
+///
+/// Binding `high_qc_round` makes the highest certificate each signer reported
+/// part of the signed statement, so the QC a timeout certificate presents as
+/// its highest can be checked against what its signers actually reported.
+/// `high_tip_round` is reserved for tip reporting and is `0` in this protocol
+/// version.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, BorshSerialize, BorshDeserialize)]
+pub struct TimeoutInfo {
+    pub epoch: u64,
+    pub round: Round,
+    pub high_qc_round: Round,
+    pub high_tip_round: Round,
+}
+
+/// The signers of one distinct `(high_qc_round, high_tip_round)` statement
+/// inside a [`TimeoutCert`].
+#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+pub struct TcGroup {
+    pub high_qc_round: Round,
+    pub high_tip_round: Round,
+    pub signers: SignerBitmap,
+}
+
+/// A quorum of timeouts for `round`.
+///
+/// Signers are grouped by the statement they signed; `groups` is sorted by
+/// `(high_qc_round, high_tip_round)` with pairwise-disjoint signers. `agg_sig`
+/// is one aggregate over all signatures (one distinct message per group).
+/// `high_qc` must certify exactly the largest `high_qc_round` among the groups.
+#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+pub struct TimeoutCert {
+    pub epoch: u64,
+    pub round: Round,
+    pub groups: Vec<TcGroup>,
+    pub agg_sig: [u8; BLS_SIGNATURE_BYTES],
+    pub high_qc: QuorumCert,
+}
+
+impl TimeoutCert {
+    /// The highest `high_qc_round` any signer reported, if there is a group.
+    pub fn max_high_qc_round(&self) -> Option<Round> {
+        self.groups.iter().map(|group| group.high_qc_round).max()
+    }
+
+    /// The statement signed by the members of `group`.
+    pub fn info_of(&self, group: &TcGroup) -> TimeoutInfo {
+        TimeoutInfo {
+            epoch: self.epoch,
+            round: self.round,
+            high_qc_round: group.high_qc_round,
+            high_tip_round: group.high_tip_round,
         }
     }
 }
@@ -100,41 +195,70 @@ mod tests {
     use borsh::{from_slice, to_vec};
 
     #[test]
-    fn default_is_empty_secp() {
-        assert_eq!(AggSig::default(), AggSig::Secp(Vec::new()));
+    fn bitmap_round_trips_indices_and_is_canonical() {
+        let bitmap = SignerBitmap::from_indices(10, [0, 3, 9]).unwrap();
+        assert_eq!(bitmap.as_bytes(), &[0b0000_1001, 0b0000_0010]);
+        assert_eq!(bitmap.indices(), vec![0, 3, 9]);
+        assert_eq!(bitmap.count(), 3);
+        assert!(bitmap.is_canonical_for(10));
+        assert!(
+            !bitmap.is_canonical_for(9),
+            "bit 9 is out of range for 9 members"
+        );
+        assert!(!bitmap.is_canonical_for(17), "wrong length");
+        assert!(SignerBitmap::from_indices(10, [10]).is_none());
+        assert!(SignerBitmap::zeros(0).is_canonical_for(0));
+        assert!(SignerBitmap::from_indices(8, [7])
+            .unwrap()
+            .is_canonical_for(8));
     }
 
     #[test]
-    fn secp_variant_tag_is_zero() {
-        // borsh enum discriminant: first variant (Secp) => leading byte 0x00.
-        let bytes = to_vec(&AggSig::Secp(Vec::new())).unwrap();
-        assert_eq!(bytes[0], 0x00);
+    fn bitmap_rejects_trailing_bits_and_detects_overlap() {
+        let trailing = SignerBitmap::from_bytes(vec![0, 0b1000_0000]);
+        assert!(!trailing.is_canonical_for(10));
+        let a = SignerBitmap::from_indices(10, [1, 2]).unwrap();
+        let b = SignerBitmap::from_indices(10, [3]).unwrap();
+        let c = SignerBitmap::from_indices(10, [2]).unwrap();
+        assert!(a.is_disjoint(&b));
+        assert!(!a.is_disjoint(&c));
     }
 
     #[test]
-    fn bls_variant_tag_is_one_and_fixed_len() {
-        let agg = AggSig::Bls(BlsAgg {
-            agg_sig: [7u8; 96],
-            signers: vec![NodeId([1; 20]), NodeId([2; 20])],
-        });
-        let bytes = to_vec(&agg).unwrap();
-        assert_eq!(bytes[0], 0x01);
-        // roundtrip
-        let back: AggSig = from_slice(&bytes).unwrap();
-        assert_eq!(agg, back);
+    fn certificates_round_trip() {
+        let qc = QuorumCert {
+            block_id: Hash([1; 32]),
+            round: Round(4),
+            agg: BlsAgg {
+                agg_sig: [7; BLS_SIGNATURE_BYTES],
+                signers: SignerBitmap::from_indices(4, [0, 1, 2]).unwrap(),
+            },
+        };
+        assert_eq!(from_slice::<QuorumCert>(&to_vec(&qc).unwrap()).unwrap(), qc);
+        let tc = TimeoutCert {
+            epoch: 2,
+            round: Round(6),
+            groups: vec![TcGroup {
+                high_qc_round: Round(4),
+                high_tip_round: Round(0),
+                signers: SignerBitmap::from_indices(4, [0, 1, 3]).unwrap(),
+            }],
+            agg_sig: [9; BLS_SIGNATURE_BYTES],
+            high_qc: qc,
+        };
+        assert_eq!(
+            from_slice::<TimeoutCert>(&to_vec(&tc).unwrap()).unwrap(),
+            tc
+        );
+        assert_eq!(tc.max_high_qc_round(), Some(Round(4)));
+        assert_eq!(tc.info_of(&tc.groups[0]).high_qc_round, Round(4));
     }
 
     #[test]
-    fn aggsig_borsh_roundtrip_both_variants() {
-        let secp = AggSig::Secp(vec![(NodeId([3; 20]), vec![9, 9, 9])]);
-        let secp2: AggSig = from_slice(&to_vec(&secp).unwrap()).unwrap();
-        assert_eq!(secp, secp2);
-
-        let bls = AggSig::Bls(BlsAgg {
-            agg_sig: [0xab; 96],
-            signers: vec![NodeId([0; 20])],
-        });
-        let bls2: AggSig = from_slice(&to_vec(&bls).unwrap()).unwrap();
-        assert_eq!(bls, bls2);
+    fn genesis_qc_has_an_empty_aggregate() {
+        let genesis = QuorumCert::genesis();
+        assert_eq!(genesis.round, Round(0));
+        assert_eq!(genesis.agg, BlsAgg::empty());
+        assert_eq!(genesis.agg.signers.count(), 0);
     }
 }

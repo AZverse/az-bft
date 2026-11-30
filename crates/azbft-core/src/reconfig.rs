@@ -7,13 +7,14 @@
 use azbft_crypto::aggregator::verify_agg;
 use azbft_crypto::domain::Domain;
 use azbft_types::{
-    Block, ChainAnchorV2, Checkpoint, CommitCert, EpochChangeCert, QuorumCert, Reconfig,
+    Block, ChainAnchorV2, Checkpoint, CommitCert, EpochChangeCert, Hash, QuorumCert, Reconfig,
     ValidatorSet,
 };
 
 /// Verifies that `block` is committed by a certified child in the next round.
 /// Both quorum certificates must verify against `vset`.
 pub fn verify_two_chain_commit(
+    chain: &Hash,
     block: &Block,
     child: &Block,
     commit_qc: &QuorumCert,
@@ -26,7 +27,7 @@ pub fn verify_two_chain_commit(
     // checkpoint chain to contain certificates created under either scheme.
     if verify_agg(
         &commit_qc.agg,
-        &azbft_types::vote_digest(&child.id(), commit_qc.round),
+        &azbft_types::vote_digest(chain, child.epoch, &child.id(), commit_qc.round),
         Domain::Vote,
         vset,
     )
@@ -39,7 +40,7 @@ pub fn verify_two_chain_commit(
     }
     if verify_agg(
         &child.parent_qc.agg,
-        &azbft_types::vote_digest(&block.id(), child.parent_qc.round),
+        &azbft_types::vote_digest(chain, block.epoch, &block.id(), child.parent_qc.round),
         Domain::Vote,
         vset,
     )
@@ -51,8 +52,8 @@ pub fn verify_two_chain_commit(
 }
 
 /// Verifies a generic two-chain commit certificate against `vset`.
-pub fn verify_commit_cert(cc: &CommitCert, vset: &ValidatorSet) -> bool {
-    verify_two_chain_commit(&cc.block, &cc.child, &cc.commit_qc, vset)
+pub fn verify_commit_cert(chain: &Hash, cc: &CommitCert, vset: &ValidatorSet) -> bool {
+    verify_two_chain_commit(chain, &cc.block, &cc.child, &cc.commit_qc, vset)
 }
 
 /// Verifies a checkpoint from the genesis validator set.
@@ -61,6 +62,7 @@ pub fn verify_commit_cert(cc: &CommitCert, vset: &ValidatorSet) -> bool {
 /// epoch, in order and without gaps. Validation and adoption use the same
 /// sequence, whose terminal certificate identifies the checkpoint commit proof.
 pub fn verify_checkpoint(
+    chain: &Hash,
     cp: &Checkpoint,
     genesis_vset: &ValidatorSet,
     ecc_chain: &[EpochChangeCert],
@@ -74,15 +76,19 @@ pub fn verify_checkpoint(
         return false;
     }
 
+    // The trust root itself must carry a proof of possession for every key.
+    if !azbft_crypto::aggregator::verify_vset_pops(genesis_vset) {
+        return false;
+    }
     let mut cur_vset = genesis_vset.clone();
     let mut signer_vset = genesis_vset.clone();
     // Advance through the exact certificate sequence supplied for adoption.
     for (k, ecc) in ecc_chain.iter().enumerate() {
-        if !verify_epoch_change_cert(ecc, &cur_vset, k as u64) {
+        if !verify_epoch_change_cert(chain, ecc, &cur_vset, k as u64) {
             return false;
         }
-        // Every adopted BLS key must carry a proof of possession. Secp-only
-        // validator sets require no BLS proof.
+        // Every member of an adopted set must carry a BLS key with a valid
+        // proof of possession.
         if !azbft_crypto::aggregator::verify_vset_pops(ecc.next_set()) {
             return false;
         }
@@ -102,7 +108,7 @@ pub fn verify_checkpoint(
             return false;
         }
     }
-    if !verify_commit_cert(&cp.commit_cert, &signer_vset) {
+    if !verify_commit_cert(chain, &cp.commit_cert, &signer_vset) {
         return false;
     }
     if cp.epoch > 0 {
@@ -127,12 +133,18 @@ pub fn is_execution_reconfig(rc: &Reconfig) -> bool {
 
 /// Verifies a two-chain epoch-change certificate for `expected_epoch`.
 pub fn verify_epoch_change_cert(
+    chain: &Hash,
     ecc: &EpochChangeCert,
     vset: &ValidatorSet,
     expected_epoch: u64,
 ) -> bool {
-    verify_two_chain_commit(&ecc.reconfig_block, &ecc.child_block, &ecc.commit_qc, vset)
-        && ecc.reconfig_block.reconfig.is_some()
+    verify_two_chain_commit(
+        chain,
+        &ecc.reconfig_block,
+        &ecc.child_block,
+        &ecc.commit_qc,
+        vset,
+    ) && ecc.reconfig_block.reconfig.is_some()
         && ecc.reconfig_block.epoch == ecc.child_block.epoch
         && ecc.reconfig_block.epoch == expected_epoch
 }
@@ -140,46 +152,49 @@ pub fn verify_epoch_change_cert(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use azbft_crypto::aggregator::{SecpMultiSig, VoteAggregator};
-    use azbft_crypto::keypair::Keypair;
+    use azbft_crypto::aggregator::aggregate;
+    use azbft_crypto::test_keys::{validator_set, TestValidator};
     use azbft_types::*;
+
+    const CHAIN: Hash = Hash([0xa5; 32]);
+    type Keypair = TestValidator;
 
     /// 4 validator(seeds 1..=4),quorum=3.
     fn validators() -> (Vec<Keypair>, ValidatorSet) {
         let kps: Vec<Keypair> = (1..=4u64).map(Keypair::from_seed).collect();
-        let members = kps
-            .iter()
-            .map(|k| (k.node_id(), k.pubkey_bytes(), 1u64))
-            .collect();
-        (kps, ValidatorSet::new(members))
+        let vset = validator_set(&kps, 1);
+        (kps, vset)
     }
 
     fn qc_over(block_id: Hash, round: Round, kps: &[Keypair]) -> QuorumCert {
+        qc_over_in(0, block_id, round, kps)
+    }
+
+    fn qc_over_in(epoch: u64, block_id: Hash, round: Round, kps: &[Keypair]) -> QuorumCert {
+        let vset = validator_set(kps, 1);
         let sigs: Vec<(NodeId, Vec<u8>)> = kps
             .iter()
             .take(3)
             .map(|k| {
                 (
                     k.node_id(),
-                    k.sign(Domain::Vote, &azbft_types::vote_digest(&block_id, round).0),
+                    k.sign_bls(
+                        Domain::Vote,
+                        &azbft_types::vote_digest(&CHAIN, epoch, &block_id, round).0,
+                    ),
                 )
             })
             .collect();
         QuorumCert {
             block_id,
             round,
-            agg: SecpMultiSig::aggregate(&sigs),
+            agg: aggregate(&vset, &sigs).unwrap(),
         }
     }
 
     fn valid_ecc(epoch: u64, r0: u64) -> (EpochChangeCert, ValidatorSet) {
         let (kps, vset) = validators();
-        let next = ValidatorSet::new(
-            kps.iter()
-                .take(3)
-                .map(|k| (k.node_id(), k.pubkey_bytes(), 1u64))
-                .collect(),
-        );
+        let next = validator_set(&kps[..3], 1);
         let recfg = Block {
             header_version: BLOCK_HEADER_VERSION_V2,
             height: 1,
@@ -196,7 +211,7 @@ mod tests {
                 jail: None,
             }),
         };
-        let qc_recfg = qc_over(recfg.id(), Round(r0), &kps);
+        let qc_recfg = qc_over_in(epoch, recfg.id(), Round(r0), &kps);
         let child = Block {
             header_version: BLOCK_HEADER_VERSION_V2,
             height: 1,
@@ -208,7 +223,7 @@ mod tests {
             author: vset.leader(Round(r0 + 1)),
             reconfig: None,
         };
-        let qc_child = qc_over(child.id(), Round(r0 + 1), &kps);
+        let qc_child = qc_over_in(epoch, child.id(), Round(r0 + 1), &kps);
         (
             EpochChangeCert {
                 reconfig_block: recfg,
@@ -249,16 +264,16 @@ mod tests {
             child: b2.clone(),
             commit_qc: qc_over(b2.id(), Round(6), &kps),
         };
-        assert!(verify_commit_cert(&cc, &vset));
+        assert!(verify_commit_cert(&CHAIN, &cc, &vset));
         let mut bad = cc.clone();
-        bad.commit_qc.agg = AggSig::default(); // empty agg → below quorum
-        assert!(!verify_commit_cert(&bad, &vset));
+        bad.commit_qc.agg = BlsAgg::empty(); // empty agg → below quorum
+        assert!(!verify_commit_cert(&CHAIN, &bad, &vset));
     }
 
     #[test]
     fn valid_cert_verifies() {
         let (ecc, vset) = valid_ecc(0, 5);
-        assert!(verify_epoch_change_cert(&ecc, &vset, 0));
+        assert!(verify_epoch_change_cert(&CHAIN, &ecc, &vset, 0));
         assert_eq!(ecc.epoch(), 0);
         assert_eq!(ecc.next_set().len(), 3);
     }
@@ -267,14 +282,14 @@ mod tests {
     fn reconfig_none_fails() {
         let (mut ecc, vset) = valid_ecc(0, 5);
         ecc.reconfig_block.reconfig = None;
-        assert!(!verify_epoch_change_cert(&ecc, &vset, 0));
+        assert!(!verify_epoch_change_cert(&CHAIN, &ecc, &vset, 0));
     }
 
     #[test]
     fn tampered_commit_qc_fails() {
         let (mut ecc, vset) = valid_ecc(0, 5);
-        ecc.commit_qc.agg = AggSig::default();
-        assert!(!verify_epoch_change_cert(&ecc, &vset, 0));
+        ecc.commit_qc.agg = BlsAgg::empty();
+        assert!(!verify_epoch_change_cert(&CHAIN, &ecc, &vset, 0));
     }
 
     #[test]
@@ -283,26 +298,21 @@ mod tests {
         let (mut ecc, vset) = valid_ecc(0, 5);
         ecc.child_block.round = Round(8);
         ecc.commit_qc = qc_over(ecc.child_block.id(), Round(8), &kps);
-        assert!(!verify_epoch_change_cert(&ecc, &vset, 0));
+        assert!(!verify_epoch_change_cert(&CHAIN, &ecc, &vset, 0));
     }
 
     #[test]
     fn wrong_vset_fails() {
         let (ecc, _vset) = valid_ecc(0, 5);
-        let other = ValidatorSet::new(
-            (10..=13u64)
-                .map(Keypair::from_seed)
-                .map(|k| (k.node_id(), k.pubkey_bytes(), 1u64))
-                .collect(),
-        );
-        assert!(!verify_epoch_change_cert(&ecc, &other, 0));
+        let other = validator_set(&(10..=13u64).map(Keypair::from_seed).collect::<Vec<_>>(), 1);
+        assert!(!verify_epoch_change_cert(&CHAIN, &ecc, &other, 0));
     }
 
     #[test]
     fn wrong_expected_epoch_fails() {
         let (ecc, vset) = valid_ecc(0, 5);
-        assert!(!verify_epoch_change_cert(&ecc, &vset, 1));
-        assert!(verify_epoch_change_cert(&ecc, &vset, 0));
+        assert!(!verify_epoch_change_cert(&CHAIN, &ecc, &vset, 1));
+        assert!(verify_epoch_change_cert(&CHAIN, &ecc, &vset, 0));
     }
 
     // ===== Checkpoint validation: verify_checkpoint adversarial tests =====
@@ -312,11 +322,8 @@ mod tests {
     /// A validator set built from keypair seeds (stake 1 each).
     fn vset_from_seeds(seeds: &[u64]) -> (Vec<Keypair>, ValidatorSet) {
         let kps: Vec<Keypair> = seeds.iter().copied().map(Keypair::from_seed).collect();
-        let members = kps
-            .iter()
-            .map(|k| (k.node_id(), k.pubkey_bytes(), 1u64))
-            .collect();
-        (kps, ValidatorSet::new(members))
+        let vset = validator_set(&kps, 1);
+        (kps, vset)
     }
 
     /// Build a real, cryptographically-valid ECC for `epoch` whose 2-chain is
@@ -341,7 +348,7 @@ mod tests {
                 jail: None,
             }),
         };
-        let qc_recfg = qc_over(recfg.id(), Round(r0), signer_kps);
+        let qc_recfg = qc_over_in(epoch, recfg.id(), Round(r0), signer_kps);
         let child = Block {
             header_version: BLOCK_HEADER_VERSION_V2,
             height: 1,
@@ -353,7 +360,7 @@ mod tests {
             author: NodeId::default(),
             reconfig: None,
         };
-        let qc_child = qc_over(child.id(), Round(r0 + 1), signer_kps);
+        let qc_child = qc_over_in(epoch, child.id(), Round(r0 + 1), signer_kps);
         EpochChangeCert {
             reconfig_block: recfg,
             child_block: child,
@@ -402,7 +409,7 @@ mod tests {
     #[test]
     fn valid_checkpoint_adopts() {
         let (genesis_vset, chain, cp) = build_chain(3);
-        assert!(verify_checkpoint(&cp, &genesis_vset, &chain));
+        assert!(verify_checkpoint(&CHAIN, &cp, &genesis_vset, &chain));
         assert_eq!(cp.epoch, 3);
         assert_eq!(&cp.validator_set, chain.last().unwrap().next_set());
     }
@@ -411,14 +418,14 @@ mod tests {
     fn checkpoint_rejects_a_tampered_chain_anchor() {
         let (genesis_vset, chain, mut cp) = build_chain(3);
         cp.chain_anchor.timestamp_ms += 1;
-        assert!(!verify_checkpoint(&cp, &genesis_vset, &chain));
+        assert!(!verify_checkpoint(&CHAIN, &cp, &genesis_vset, &chain));
     }
 
     #[test]
     fn checkpoint_rejects_a_height_outside_the_signed_anchor() {
         let (genesis_vset, chain, mut cp) = build_chain(3);
         cp.height += 1;
-        assert!(!verify_checkpoint(&cp, &genesis_vset, &chain));
+        assert!(!verify_checkpoint(&CHAIN, &cp, &genesis_vset, &chain));
     }
 
     #[test]
@@ -426,26 +433,26 @@ mod tests {
         let (genesis_vset, chain, mut cp) = build_chain(3);
         // Swap the claimed active set to a different one ⇒ step 2 fails.
         cp.validator_set = vset_from_seeds(&[200, 201, 202, 203]).1;
-        assert!(!verify_checkpoint(&cp, &genesis_vset, &chain));
+        assert!(!verify_checkpoint(&CHAIN, &cp, &genesis_vset, &chain));
     }
 
     #[test]
     fn tampered_commit_cert_rejected() {
         let (genesis_vset, chain, mut cp) = build_chain(3);
         // Strip the commit_qc signatures ⇒ step 3 (verify_commit_cert) fails.
-        cp.commit_cert.commit_qc.agg = AggSig::default();
-        assert!(!verify_checkpoint(&cp, &genesis_vset, &chain));
+        cp.commit_cert.commit_qc.agg = BlsAgg::empty();
+        assert!(!verify_checkpoint(&CHAIN, &cp, &genesis_vset, &chain));
     }
 
     #[test]
     fn wrong_epoch_length_mismatch_rejected() {
         let (genesis_vset, chain, cp) = build_chain(3);
         // cp.epoch=3 but pass only a 2-ECC chain ⇒ step 0 length check fails.
-        assert!(!verify_checkpoint(&cp, &genesis_vset, &chain[..2]));
+        assert!(!verify_checkpoint(&CHAIN, &cp, &genesis_vset, &chain[..2]));
         // cp.epoch declared smaller than the (correct) chain length ⇒ step 0 fails.
         let mut cp2 = cp.clone();
         cp2.epoch = 2;
-        assert!(!verify_checkpoint(&cp2, &genesis_vset, &chain));
+        assert!(!verify_checkpoint(&CHAIN, &cp2, &genesis_vset, &chain));
     }
 
     #[test]
@@ -458,7 +465,7 @@ mod tests {
         // still passes; step 3 verify_commit_cert would also fail on the mutated
         // block, but step 4 is the documented guard for anchor self-consistency.)
         cp.commit_cert.block.epoch = 1;
-        assert!(!verify_checkpoint(&cp, &genesis_vset, &chain));
+        assert!(!verify_checkpoint(&CHAIN, &cp, &genesis_vset, &chain));
     }
 
     #[test]
@@ -468,7 +475,7 @@ mod tests {
         // chain becomes [e0, e0, e2] — length matches cp.epoch but epoch labels
         // are 0,0,2 not 0,1,2 ⇒ step 1's expected_epoch=k binding rejects at k=1.
         chain[1] = chain[0].clone();
-        assert!(!verify_checkpoint(&cp, &genesis_vset, &chain));
+        assert!(!verify_checkpoint(&CHAIN, &cp, &genesis_vset, &chain));
     }
 
     #[test]
@@ -477,7 +484,7 @@ mod tests {
         // Swap epoch-0 and epoch-1 ECCs ⇒ first ECC has epoch 1 != expected 0,
         // AND it isn't signed by genesis_vset ⇒ step 1 fails immediately.
         chain.swap(0, 1);
-        assert!(!verify_checkpoint(&cp, &genesis_vset, &chain));
+        assert!(!verify_checkpoint(&CHAIN, &cp, &genesis_vset, &chain));
     }
 
     #[test]
@@ -515,12 +522,18 @@ mod tests {
         };
         // Internally self-consistent against the attacker's own genesis…
         assert!(verify_checkpoint(
+            &CHAIN,
             &forged_cp,
             &attacker_genesis,
             &forged_chain
         ));
         // …but rejected against the real genesis root.
-        assert!(!verify_checkpoint(&forged_cp, &real_genesis, &forged_chain));
+        assert!(!verify_checkpoint(
+            &CHAIN,
+            &forged_cp,
+            &real_genesis,
+            &forged_chain
+        ));
     }
 
     #[test]
@@ -553,7 +566,7 @@ mod tests {
             timestamp_ms: 2,
             epoch: 1,
             round: Round(10),
-            parent_qc: qc_over(b1.id(), Round(9), &kps),
+            parent_qc: qc_over_in(1, b1.id(), Round(9), &kps),
             payload_hash: blake3_id(&b"plain2".to_vec()),
             author: NodeId::default(),
             reconfig: None,
@@ -563,12 +576,13 @@ mod tests {
         cp.commit_cert = CommitCert {
             block: b1,
             child: b2.clone(),
-            commit_qc: qc_over(b2.id(), Round(10), &kps),
+            commit_qc: qc_over_in(1, b2.id(), Round(10), &kps),
         };
         // Sanity: the commit_cert IS valid for epoch-1's signer set (rejection is
         // purely the anchor/reconfig binding, not a signature failure).
-        assert!(verify_commit_cert(&cp.commit_cert, &signer));
+        assert!(verify_commit_cert(&CHAIN, &cp.commit_cert, &signer));
         assert!(!verify_checkpoint(
+            &CHAIN,
             &cp,
             &genesis_vset,
             &cp_chain_for(&cp, &genesis_vset)
@@ -609,7 +623,7 @@ mod tests {
             .iter()
             .enumerate()
             .map(|(i, &seed)| {
-                let k = Keypair::from_seed(seed);
+                let k = Keypair::from_seed(seed).secp;
                 let bsk = BlsSecretKey::from_seed(800 + i as u64);
                 let pop = if !pop_valid && i == 0 {
                     BlsSecretKey::from_seed(515_151)
@@ -651,7 +665,7 @@ mod tests {
         // valid PoPs verifies exactly like a secp-only one.
         let (genesis_vset, chain, cp) = checkpoint_with_bls_next_set(true);
         assert!(
-            verify_checkpoint(&cp, &genesis_vset, &chain),
+            verify_checkpoint(&CHAIN, &cp, &genesis_vset, &chain),
             "checkpoint handing off to a BLS committee with valid PoPs must verify"
         );
     }
@@ -666,7 +680,7 @@ mod tests {
         // checkpoint adoption. CONTENT-driven, independent of forming scheme.
         let (genesis_vset, chain, cp) = checkpoint_with_bls_next_set(false);
         assert!(
-            !verify_checkpoint(&cp, &genesis_vset, &chain),
+            !verify_checkpoint(&CHAIN, &cp, &genesis_vset, &chain),
             "checkpoint handing off to a committee with a forged PoP must be rejected (rogue-key defense)"
         );
     }
@@ -690,6 +704,6 @@ mod tests {
         }
         // Length is 3 == cp.epoch, so step 0 passes, but step 1 expects epoch 0
         // at k=0 while shifted[0].epoch == 1 ⇒ rejected.
-        assert!(!verify_checkpoint(&cp, &genesis_vset, &shifted));
+        assert!(!verify_checkpoint(&CHAIN, &cp, &genesis_vset, &shifted));
     }
 }

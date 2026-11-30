@@ -27,8 +27,11 @@ use crate::event::{Event, LogicalTime};
 use crate::evidence::{
     verify_equivocation_proof, verify_operator_multisig, verify_reconfig_authorized,
 };
-use crate::state::{AggScheme, ConsensusCore};
-use azbft_crypto::aggregator::{verify_agg, BlsMultiSig, SecpMultiSig, VoteAggregator};
+use crate::state::{CollectedSig, CollectedTimeout, ConsensusCore, VERIFIED_QC_CACHE};
+use azbft_crypto::aggregator::{
+    aggregate, aggregate_timeout_cert, timeout_info_is_well_formed, verify_agg, verify_timeout_cert,
+};
+use azbft_crypto::bls::{bls_verify, verify_batch_same_message, BlsPublicKey, BlsSignature};
 use azbft_crypto::domain::Domain;
 use azbft_types::{evidence::EquivocationProof, *};
 
@@ -133,6 +136,16 @@ impl ConsensusCore {
         // a changed safety snapshot is synchronously persisted at index 0 below,
         // before every Send/Broadcast. Stable sorting preserves causal order
         // within each class (notably ancestors-first Commit order).
+        // A core that may not sign (see `SigningBlocked`) still follows the
+        // chain, but none of its votes, timeouts or proposals leave it.
+        if self.signing_blocked.is_some() {
+            cmds.retain(|command| {
+                !matches!(
+                    command,
+                    Command::Send(_, _) | Command::Broadcast(_) | Command::CreatePayload { .. }
+                )
+            });
+        }
         cmds.sort_by_key(command_execution_class);
         if self.safety_snapshot() != before {
             cmds.insert(0, Command::Persist(self.safety_snapshot()));
@@ -174,7 +187,7 @@ impl ConsensusCore {
                 if self.epoch_ending_round.is_none()
                     && self.vset.contains(&x)
                     && proof.vote_a.inner.voter == x
-                    && verify_equivocation_proof(&proof, &self.vset)
+                    && verify_equivocation_proof(&self.chain, &proof, &self.vset)
                 {
                     self.pending_reconfig = Some(Reconfig {
                         next_set: self.vset.without(&x),
@@ -187,6 +200,7 @@ impl ConsensusCore {
             }
             Event::RequestJail(jail_vset, sig, jr) => {
                 let jail_bytes = azbft_types::reconfig_signing_bytes_jail(
+                    &self.chain,
                     &jail_vset,
                     self.epoch,
                     &Some(jr.clone()),
@@ -270,15 +284,11 @@ impl ConsensusCore {
         // this is what binds the QC's round into the signature, so a valid QC can
         // no longer be relabelled to a different round. Returns false on failure
         // so callers (on_proposal) can refuse to vote on an unverifiable parent.
-        if qc.round.0 != 0
-            && verify_agg(
-                &qc.agg,
-                &vote_digest(&qc.block_id, qc.round),
-                Domain::Vote,
-                &self.vset,
-            )
-            .is_err()
-        {
+        if qc.round.0 == 0 {
+            if *qc != QuorumCert::genesis() {
+                return false;
+            }
+        } else if !self.qc_verified(qc) {
             return false;
         }
 
@@ -296,6 +306,10 @@ impl ConsensusCore {
                 return false;
             }
         }
+
+        // The lock is the highest certified round seen (persisted with the
+        // vote watermark). See `SafetyRules::observe_qc_round`.
+        self.safety.observe_qc_round(qc.round);
 
         // (2) adopt as high_qc if it is at least as high. `>=` (not `>`) so a
         //     QC at the same round as the current high_qc — e.g. re-derived
@@ -323,7 +337,7 @@ impl ConsensusCore {
             }
             // Call `update_on_qc` once because it both raises the lock and
             // returns the commit target.
-            if let Some(commit_id) = self.safety.update_on_qc(&b) {
+            if let Some(commit_id) = self.safety.update_on_qc(qc.round, &b) {
                 // `commit` returns ancestors first, with the commit target at
                 // the tail. Each emitted block carries its linked certificate;
                 // indexed iteration provides the following blocks used by that
@@ -470,7 +484,7 @@ impl ConsensusCore {
         // Author-signature check (concern #3): Domain::Proposal over the borsh
         // bytes of the *whole* proposal (block + last_round_tc), so the TC the
         // leader attaches is covered too.
-        let prop_bytes = borsh::to_vec(&prop).expect("borsh");
+        let prop_bytes = proposal_signing_bytes(&self.chain, &prop);
         if !azbft_crypto::keypair::verify(Domain::Proposal, &prop_bytes, &sp.sig, &pk) {
             return out;
         }
@@ -507,7 +521,13 @@ impl ConsensusCore {
                 if !crate::reconfig::is_execution_reconfig(rc) {
                     return out;
                 }
-            } else if !verify_reconfig_authorized(&self.vset, rc, self.epoch, &self.operator_set) {
+            } else if !verify_reconfig_authorized(
+                &self.chain,
+                &self.vset,
+                rc,
+                self.epoch,
+                &self.operator_set,
+            ) {
                 return out;
             }
             // Consumed-evidence replay protection: reject a reconfig that reuses an already-consumed
@@ -607,33 +627,21 @@ impl ConsensusCore {
             let Some(tc) = prop.last_round_tc.as_ref() else {
                 return out;
             };
-            if tc.round.0 + 1 != b.round.0 {
+            if tc.epoch != self.epoch || tc.round.0 + 1 != b.round.0 {
                 return out;
             }
-            // The timeout certificate's highest QC is the only safe parent for
-            // the first proposal after a view change. Merely checking the TC's
-            // round/aggregate is insufficient: a leader whose local `high_qc`
-            // is stale could otherwise attach a valid TC while extending a
-            // different, older QC. With two-chain finality that can make
-            // different replicas commit sibling blocks depending on message
-            // arrival order. QC aggregates are not canonical (different quorum
-            // subsets may certify the same block), so bind identity by
-            // `(round, block_id)`, not by aggregate bytes.
-            if tc.high_qc.round != b.parent_qc.round || tc.high_qc.block_id != b.parent_qc.block_id
-            {
+            // A valid TC carries a quorum of BLS timeout signatures, each over
+            // the signer's reported high-QC round, and presents as `high_qc` the
+            // certificate of the highest round any signer reported.
+            if verify_timeout_cert(&self.chain, tc, &self.vset).is_err() {
                 return out;
             }
-            // A valid TC carries a quorum of timeout signatures over both the
-            // epoch and round. Binding the epoch prevents replay after an epoch
-            // transition resets the round counter.
-            if verify_agg(
-                &tc.agg,
-                &timeout_digest(self.epoch, tc.round),
-                Domain::Timeout,
-                &self.vset,
-            )
-            .is_err()
-            {
+            // The first proposal after a view change must extend a QC at least
+            // as high as every high QC its TC's signers reported. Any quorum of
+            // timeouts includes an honest voter of the latest consecutive pair,
+            // so this keeps a proposal from bypassing a two-chain commit by
+            // extending an older certificate.
+            if b.parent_qc.round < tc.high_qc.round {
                 return out;
             }
         }
@@ -662,17 +670,12 @@ impl ConsensusCore {
                 self.pacemaker
                     .timer_duration_led_by(b.round, Some(b.author)),
             ));
-            // Vote is signed over vote_digest(block_id, round) under Domain::Vote
-            // — binding the round so a valid QC cannot be relabelled — matching
-            // how the QC verifier checks an aggregated cert. The single-vote
-            // scheme follows the forming scheme: secp single-sig on a secp
-            // network, a BLS single-sig (folded later into one aggregate) on a
-            // BLS network.
-            let vd = vote_digest(&vote.block_id, vote.round);
-            let sig = match self.agg_scheme {
-                AggScheme::Secp => self.signer.sign(Domain::Vote, &vd.0),
-                AggScheme::Bls => self.signer.sign_bls_vote(&vd.0),
-            };
+            // The vote is a BLS vote-key signature over the chain-bound
+            // vote_digest(chain, epoch, block_id, round) under Domain::Vote —
+            // binding the round so a valid QC cannot be relabelled — matching
+            // how the QC verifier checks an aggregated cert.
+            let vd = self.vote_message(&vote.block_id, vote.round);
+            let sig = self.signer.sign_bls(Domain::Vote, &vd.0);
             // The next leader extends `b`, so its liveness QC is `b.parent_qc`, which
             // is known now — before any QC on `b` exists.
             let next = self.vset.leader_after(
@@ -695,100 +698,168 @@ impl ConsensusCore {
         out
     }
 
-    /// Vote path (run by the round's vote collector = leader of `round+1`):
-    /// verify the vote, detect equivocation, collect it, and once collected
-    /// stake crosses quorum build the QC and feed it through [`process_qc`].
+    /// The BLS vote key of a member, decoded.
+    pub(crate) fn bls_key_of(&self, id: &NodeId) -> Option<BlsPublicKey> {
+        self.vset
+            .bls_pubkey_of(id)
+            .and_then(BlsPublicKey::from_bytes)
+    }
+
+    /// The digest a vote for `(block_id, round)` in this epoch signs.
+    pub(crate) fn vote_message(&self, block_id: &Hash, round: Round) -> Hash {
+        vote_digest(&self.chain, self.epoch, block_id, round)
+    }
+
+    /// Verify one vote signature individually.
+    fn vote_sig_valid(&self, vote: &Vote, sig: &[u8]) -> bool {
+        match (self.bls_key_of(&vote.voter), BlsSignature::from_bytes(sig)) {
+            (Some(pk), Some(sig)) => bls_verify(
+                Domain::Vote,
+                &self.vote_message(&vote.block_id, vote.round).0,
+                &sig,
+                &pk,
+            ),
+            _ => false,
+        }
+    }
+
+    /// Batch-verify the unverified entries of `entries`, all over `msg`, drop
+    /// the invalid ones and mark the rest verified. One aggregate check when all
+    /// are valid; bisection otherwise.
+    fn settle_same_message(&self, domain: Domain, msg: &Hash, entries: &mut Vec<CollectedSig>) {
+        let pending: Vec<usize> = (0..entries.len())
+            .filter(|i| !entries[*i].verified)
+            .collect();
+        if pending.is_empty() {
+            return;
+        }
+        let mut items = Vec::with_capacity(pending.len());
+        let mut decodable = Vec::with_capacity(pending.len());
+        for i in &pending {
+            if let (Some(pk), Some(sig)) = (
+                self.bls_key_of(&entries[*i].signer),
+                BlsSignature::from_bytes(&entries[*i].sig),
+            ) {
+                items.push((pk, sig));
+                decodable.push(*i);
+            }
+        }
+        let flags = verify_batch_same_message(domain, &msg.0, &items);
+        let mut valid = vec![false; entries.len()];
+        for (i, ok) in decodable.iter().zip(flags) {
+            valid[*i] = ok;
+        }
+        let mut index = 0;
+        entries.retain_mut(|entry| {
+            let keep = entry.verified || valid[index];
+            entry.verified = keep;
+            index += 1;
+            keep
+        });
+    }
+
+    fn stake_of_entries<'a>(&self, signers: impl Iterator<Item = &'a NodeId>) -> u64 {
+        signers.map(|n| self.vset.stake_of(n).unwrap_or(0)).sum()
+    }
+
+    /// Vote path (run by the round's vote collectors: the block author and the
+    /// leader of `round+1`): detect equivocation, collect the vote, and once
+    /// collected stake crosses quorum build the QC and feed it through
+    /// [`process_qc`].
     ///
-    /// Signature verification is HOISTED above the `qc_formed` early-return
-    /// (equivocation detection): every arriving vote is verified before checking whether the
-    /// QC already formed, so a late equivocating vote is never silently dropped
-    /// by the early-return before its double-sign is observed.
+    /// Signatures are verified optimistically: a vote from a member with a
+    /// decodable signature is collected unverified, and the collection is
+    /// batch-verified (one aggregate check, bisection on failure) only when its
+    /// stake reaches quorum. Invalid entries are dropped; only verified votes
+    /// count toward quorum or enter the QC. A second, different signature from
+    /// a voter already collected is verified individually and replaces an
+    /// unverified entry only when valid, so a forged entry cannot crowd out the
+    /// real vote. Equivocation evidence is only ever built from two
+    /// individually verified votes.
     pub(crate) fn on_vote(&mut self, sv: Signed<Vote>) -> Vec<Command> {
         let mut out = Vec::new();
-        let vote = sv.inner.clone(); // NOTE: .clone() — sv is reused below (must stay whole)
+        let vote = sv.inner.clone();
         if vote.epoch != self.epoch {
             return out;
         }
-        // —— signature verification HOISTED above the qc_formed early-return ——
-        // The single-vote signature scheme follows the forming scheme: a
-        // secp single-sig verify on a secp network, a BLS single-sig verify on a
-        // BLS network. (The QC built from these is verified again per-variant in
-        // process_qc; this hoisted check keeps an unverified/equivocating vote
-        // from ever being collected.)
-        let vd = vote_digest(&vote.block_id, vote.round);
-        let verified = match self.agg_scheme {
-            AggScheme::Secp => {
-                let Some(pk) = self.vset.pubkey_of(&vote.voter).map(|p| p.to_vec()) else {
-                    return out;
-                };
-                azbft_crypto::keypair::verify(Domain::Vote, &vd.0, &sv.sig, &pk)
-            }
-            AggScheme::Bls => {
-                let Some(pk_bytes) = self.vset.bls_pubkey_of(&vote.voter).map(|p| p.to_vec())
-                else {
-                    return out;
-                };
-                match (
-                    azbft_crypto::bls::BlsPublicKey::from_bytes(&pk_bytes),
-                    azbft_crypto::bls::BlsSignature::from_bytes(&sv.sig),
-                ) {
-                    (Some(pk), Some(sig)) => {
-                        azbft_crypto::bls::bls_verify(Domain::Vote, &vd.0, &sig, &pk)
-                    }
-                    _ => false,
-                }
-            }
-        };
-        if !verified {
+        if self.bls_key_of(&vote.voter).is_none() || BlsSignature::from_bytes(&sv.sig).is_none() {
             return out;
         }
         // —— equivocation detection side-branch ——
-        // Emitted BEFORE the QC/quorum section below, so when the same vote both
-        // detects an equivocation AND completes a quorum, `Command::Equivocation`
-        // precedes the `process_qc` commands in `out` (and `handle()` still
-        // prepends any `Persist` at index 0). Consumers must not assume evidence
-        // is ordered after a co-emitted Commit.
-        match self.voted.get(&(vote.round, vote.voter)) {
-            Some(prev) if prev.inner.block_id != vote.block_id => {
-                out.push(Command::Equivocation(EquivocationProof::new(
-                    prev.clone(),
-                    sv.clone(),
-                )));
+        // Emitted before the QC/quorum section below, so when the same vote both
+        // detects an equivocation and completes a quorum, `Command::Equivocation`
+        // precedes the `process_qc` commands in `out`.
+        match self.voted.get(&(vote.round, vote.voter)).cloned() {
+            Some((prev, prev_verified)) if prev.inner.block_id != vote.block_id => {
+                if !self.vote_sig_valid(&vote, &sv.sig) {
+                    return out;
+                }
+                if prev_verified || self.vote_sig_valid(&prev.inner, &prev.sig) {
+                    out.push(Command::Equivocation(EquivocationProof::new(
+                        prev,
+                        sv.clone(),
+                    )));
+                } else {
+                    self.voted
+                        .insert((vote.round, vote.voter), (sv.clone(), true));
+                }
             }
+            Some(_) => {}
             None => {
-                self.voted.insert((vote.round, vote.voter), sv.clone());
+                self.voted
+                    .insert((vote.round, vote.voter), (sv.clone(), false));
             }
-            Some(_) => {} // same block_id again: nothing
         }
-        // —— UNCHANGED below: QC/quorum (old in-place verify block deleted, now hoisted) ——
         let key = (vote.round, vote.block_id);
         if self.qc_formed.contains_key(&key) {
             return out;
         }
-        let entry = self.votes.entry(key).or_default();
-        if !entry.iter().any(|(n, _)| *n == vote.voter) {
-            entry.push((vote.voter, sv.sig));
+        let msg = self.vote_message(&vote.block_id, vote.round);
+        let mut entry = self.votes.remove(&key).unwrap_or_default();
+        match entry.iter().position(|e| e.signer == vote.voter) {
+            Some(i) if entry[i].verified || entry[i].sig == sv.sig => {}
+            Some(i) => {
+                if self.vote_sig_valid(&vote, &sv.sig) {
+                    entry[i] = CollectedSig {
+                        signer: vote.voter,
+                        sig: sv.sig,
+                        verified: true,
+                    };
+                }
+            }
+            None => entry.push(CollectedSig {
+                signer: vote.voter,
+                sig: sv.sig,
+                verified: false,
+            }),
         }
-        let power: u64 = entry
-            .iter()
-            .map(|(n, _)| self.vset.stake_of(n).unwrap_or(0))
-            .sum();
-        if power >= self.vset.quorum() {
-            // Form the QC with this node's chain-constant scheme. (Verification
-            // downstream dispatches per-variant, so peers on either scheme can
-            // verify what we form.)
-            let agg = match self.agg_scheme {
-                AggScheme::Secp => SecpMultiSig::aggregate(entry),
-                AggScheme::Bls => BlsMultiSig::aggregate(entry),
-            };
-            let qc = QuorumCert {
-                block_id: vote.block_id,
-                round: vote.round,
-                agg,
-            };
-            self.qc_formed.insert(key, ());
-            let _ = self.process_qc(&qc, &mut out);
+        let quorum = self.vset.quorum();
+        if self.stake_of_entries(entry.iter().map(|e| &e.signer)) >= quorum {
+            self.settle_same_message(Domain::Vote, &msg, &mut entry);
         }
+        let verified_power =
+            self.stake_of_entries(entry.iter().filter(|e| e.verified).map(|e| &e.signer));
+        if verified_power >= quorum {
+            let sigs: Vec<(NodeId, Vec<u8>)> = entry
+                .iter()
+                .filter(|e| e.verified)
+                .map(|e| (e.signer, e.sig.clone()))
+                .collect();
+            if let Some(agg) = aggregate(&self.vset, &sigs) {
+                let qc = QuorumCert {
+                    block_id: vote.block_id,
+                    round: vote.round,
+                    agg,
+                };
+                self.qc_formed.insert(key, ());
+                self.votes.insert(key, entry);
+                // Built only from verified signatures: valid by construction.
+                self.remember_verified_qc(&qc);
+                let _ = self.process_qc(&qc, &mut out);
+                return out;
+            }
+        }
+        self.votes.insert(key, entry);
         out
     }
 
@@ -896,14 +967,51 @@ impl ConsensusCore {
             block,
             last_round_tc,
         };
-        let sig = self
-            .signer
-            .sign(Domain::Proposal, &borsh::to_vec(&prop).expect("borsh"));
+        let sig = self.signer.sign(
+            Domain::Proposal,
+            &proposal_signing_bytes(&self.chain, &prop),
+        );
         out.push(Command::Broadcast(ConsensusMessage::Proposal(Signed {
             inner: prop,
             sig,
         })));
         out
+    }
+
+    /// This node's signed timeout for `round`, reporting its current high QC.
+    fn own_timeout(&self, round: Round) -> Signed<Timeout> {
+        let info = TimeoutInfo {
+            epoch: self.epoch,
+            round,
+            high_qc_round: self.high_qc.round,
+            high_tip_round: Round(0),
+        };
+        // Signed with the BLS vote key over the chain-bound statement, which
+        // includes the reported high-QC round.
+        let sig = self
+            .signer
+            .sign_bls(Domain::Timeout, &timeout_digest(&self.chain, &info).0);
+        Signed {
+            inner: Timeout {
+                info,
+                high_qc: self.high_qc.clone(),
+                sender: self.me,
+            },
+            sig,
+        }
+    }
+
+    /// Verify one timeout signature individually.
+    fn timeout_sig_valid(&self, t: &Timeout, sig: &[u8]) -> bool {
+        match (self.bls_key_of(&t.sender), BlsSignature::from_bytes(sig)) {
+            (Some(pk), Some(sig)) => bls_verify(
+                Domain::Timeout,
+                &timeout_digest(&self.chain, &t.info).0,
+                &sig,
+                &pk,
+            ),
+            _ => false,
+        }
     }
 
     /// Local-timeout path: if the fired timer is for the current round, bump
@@ -927,22 +1035,9 @@ impl ConsensusCore {
         // Stuck: answer the stale timeouts of this pass (again).
         self.stale_answered.clear();
         self.stuck_in_round = true;
-        let t = Timeout {
-            epoch: self.epoch,
-            round: r,
-            high_qc: self.high_qc.clone(),
-            sender: self.me,
-        };
-        // Timeout is signed over timeout_digest(epoch, round) under Domain::Timeout
-        // — binding the epoch so the resulting TC cannot be replayed in a later
-        // epoch (round resets to 1 on an epoch roll).
-        let sig = self
-            .signer
-            .sign(Domain::Timeout, &timeout_digest(self.epoch, r).0);
-        out.push(Command::Broadcast(ConsensusMessage::Timeout(Signed {
-            inner: t,
-            sig,
-        })));
+        out.push(Command::Broadcast(ConsensusMessage::Timeout(
+            self.own_timeout(r),
+        )));
         // Self re-arm with backed-off duration (pacemaker already counted this
         // timeout). Hosts only deliver timers; they never re-arm.
         out.push(Command::SetTimer(
@@ -952,31 +1047,27 @@ impl ConsensusCore {
         out
     }
 
-    /// Remote-timeout path (run by anyone collecting timeouts): verify the
-    /// timeout, absorb the QC it carries (verified via [`process_qc`]), collect
-    /// it, and once collected stake crosses quorum build the TC, adopt it as
+    /// Remote-timeout path (run by anyone collecting timeouts): absorb the QC
+    /// the timeout carries (verified via [`process_qc`]), collect the timeout,
+    /// and once verified stake crosses quorum build the TC, adopt it as
     /// `high_tc`, and advance to `round + 1`.
+    ///
+    /// A timeout is collected only when its signed statement is well formed
+    /// and matches its carried QC (`info.high_qc_round == high_qc.round`, below
+    /// the timed-out round). Signatures are verified optimistically, as for
+    /// votes: collected timeouts are batch-verified (grouped by statement) only
+    /// when a threshold decision depends on them.
     pub(crate) fn on_remote_timeout(&mut self, st: Signed<Timeout>) -> Vec<Command> {
         let mut out = Vec::new();
         let t = st.inner;
         // Cross-epoch guard: ignore a timeout from a different epoch.
-        if t.epoch != self.epoch {
+        if t.info.epoch != self.epoch {
             return out;
         }
-
-        // Verify the timeout signature (Domain::Timeout over timeout_digest(epoch,
-        // round)). t.epoch == self.epoch is enforced by the cross-epoch guard above.
-        let Some(pk) = self.vset.pubkey_of(&t.sender).map(|p| p.to_vec()) else {
-            return out;
-        };
-        if !azbft_crypto::keypair::verify(
-            Domain::Timeout,
-            &timeout_digest(t.epoch, t.round).0,
-            &st.sig,
-            &pk,
-        ) {
+        if self.bls_key_of(&t.sender).is_none() || BlsSignature::from_bytes(&st.sig).is_none() {
             return out;
         }
+        let round = t.info.round;
 
         // A validator still timing out a round this node has left: after a cold
         // restart it lost the timeouts it had collected, and this node, already
@@ -984,59 +1075,62 @@ impl ConsensusCore {
         // a certificate. Answer with this node's timeout for that round and its
         // high_qc: with the others' timeouts the peer forms the TC, and the QC
         // moves it on if the round ended with one. This node cannot vote in a
-        // round it has left, so the timeout promises nothing new; the signature
-        // binds only (epoch, round). Each (sender, round) is answered once per
-        // round or local timeout of this node, so an answer reaching a validator
-        // that has also moved on is not answered back in a loop. Only a node that
-        // has itself timed out its current round answers: while the chain makes
-        // progress a lagging validator catches up as before, and the answer
-        // changes nothing about how rounds advance.
-        // Only rounds just behind this one are answered: the restart split above is one
-        // round behind, and an unbounded window would let a faulty validator make a stuck
-        // node sign (and remember) one answer for every past round.
-        if t.round < self.round
-            && self.round.0 - t.round.0 <= STALE_ANSWER_WINDOW
+        // round it has left, so the timeout promises nothing new. Each
+        // (sender, round) is answered once per round or local timeout of this
+        // node, so an answer reaching a validator that has also moved on is not
+        // answered back in a loop. Only a node that has itself timed out its
+        // current round answers, only for rounds just behind this one, and only
+        // for an individually verified timeout.
+        if round < self.round
+            && self.round.0 - round.0 <= STALE_ANSWER_WINDOW
             && t.sender != self.me
             && self.stuck_in_round
         {
-            if !self.stale_answered.insert((t.sender, t.round)) {
+            if !self.timeout_sig_valid(&t, &st.sig)
+                || !self.stale_answered.insert((t.sender, round))
+            {
                 return out;
             }
-            let reply = Timeout {
-                epoch: self.epoch,
-                round: t.round,
-                high_qc: self.high_qc.clone(),
-                sender: self.me,
-            };
-            let sig = self
-                .signer
-                .sign(Domain::Timeout, &timeout_digest(self.epoch, t.round).0);
             out.push(Command::Send(
                 t.sender,
-                ConsensusMessage::Timeout(Signed { inner: reply, sig }),
+                ConsensusMessage::Timeout(self.own_timeout(round)),
             ));
-            return out;
-        }
-
-        if self.tc_formed.contains_key(&t.round) {
             return out;
         }
 
         // Absorb the timeout's carried high_qc — process_qc verifies it (so an
         // unverified QC riding in on a timeout can't move our lock) and may
         // commit / advance.
-        let hq = t.high_qc.clone();
-        let _ = self.process_qc(&hq, &mut out);
-
-        let entry = self.timeouts.entry(t.round).or_default();
-        if !entry.iter().any(|(n, _, _)| *n == t.sender) {
-            entry.push((t.sender, st.sig, t.high_qc));
+        let qc_ok = self.process_qc(&t.high_qc, &mut out);
+        if !qc_ok
+            || t.info.high_qc_round != t.high_qc.round
+            || !timeout_info_is_well_formed(&t.info)
+            || self.tc_formed.contains_key(&round)
+        {
+            return out;
         }
 
-        let power: u64 = entry
-            .iter()
-            .map(|(n, _, _)| self.vset.stake_of(n).unwrap_or(0))
-            .sum();
+        let mut entries = self.timeouts.remove(&round).unwrap_or_default();
+        let incoming = CollectedTimeout {
+            sig: CollectedSig {
+                signer: t.sender,
+                sig: st.sig.clone(),
+                verified: false,
+            },
+            info: t.info,
+            high_qc: t.high_qc.clone(),
+        };
+        match entries.iter().position(|e| e.sig.signer == t.sender) {
+            Some(i) if entries[i].sig.verified || entries[i].sig.sig == st.sig => {}
+            Some(i) => {
+                if self.timeout_sig_valid(&t, &st.sig) {
+                    entries[i] = incoming;
+                    entries[i].sig.verified = true;
+                }
+            }
+            None => entries.push(incoming),
+        }
+
         // A future-view timeout cannot move the core by itself: one Byzantine
         // validator could otherwise force arbitrary view jumps. Once verified,
         // de-duplicated timeout stake exceeds the maximum Byzantine stake (f+1),
@@ -1047,68 +1141,132 @@ impl ConsensusCore {
             .total_stake()
             .saturating_sub(self.vset.quorum())
             .saturating_add(1);
-        if power >= relay_threshold
-            && t.round > self.round
-            && t.round > self.safety.last_voted_round
-        {
-            self.safety.mark_timeout(t.round);
-            let relay = Timeout {
-                epoch: self.epoch,
-                round: t.round,
-                high_qc: self.high_qc.clone(),
-                sender: self.me,
-            };
-            let sig = self
-                .signer
-                .sign(Domain::Timeout, &timeout_digest(self.epoch, t.round).0);
-            out.push(Command::Broadcast(ConsensusMessage::Timeout(Signed {
-                inner: relay,
-                sig,
-            })));
+        let quorum = self.vset.quorum();
+        let relay_possible = round > self.round && round > self.safety.last_voted_round;
+        let collected = self.stake_of_entries(entries.iter().map(|e| &e.sig.signer));
+        if collected >= quorum || (relay_possible && collected >= relay_threshold) {
+            self.settle_timeouts(&mut entries);
+        }
+        let power = self.stake_of_entries(
+            entries
+                .iter()
+                .filter(|e| e.sig.verified)
+                .map(|e| &e.sig.signer),
+        );
+        if relay_possible && power >= relay_threshold {
+            self.safety.mark_timeout(round);
+            out.push(Command::Broadcast(ConsensusMessage::Timeout(
+                self.own_timeout(round),
+            )));
         }
 
-        if power >= self.vset.quorum() {
-            let sigs: Vec<(NodeId, Vec<u8>)> =
-                entry.iter().map(|(n, s, _)| (*n, s.clone())).collect();
-            // TC aggregate is ALWAYS secp — NOT matched on agg_scheme (unlike the QC
-            // site). Timeout single-sigs are signed under Domain::Timeout with the
-            // secp key (see on_local_timeout's `self.signer.sign(Domain::Timeout,..)`)
-            // and verified as secp, regardless of network scheme — so there are no
-            // BLS sigs to aggregate here, and BLS-aggregating secp bytes would be
-            // garbage. The TC's agg is also never verify_agg'd nor hashed into
-            // Block.id(), so the scheme is immaterial; secp is the correct sig type.
-            // If timeout vote signatures adopt BLS in the future, revisit this site.
-            let agg = SecpMultiSig::aggregate(&sigs);
+        if power >= quorum {
+            let verified: Vec<&CollectedTimeout> =
+                entries.iter().filter(|e| e.sig.verified).collect();
             // The TC carries the highest high_qc among the timeouts it
-            // aggregates, so the next leader proposes on the freshest cert.
-            let best_high_qc = entry
+            // aggregates, so the next leader proposes on the freshest cert. Every
+            // collected high_qc passed `process_qc` above.
+            let best_high_qc = verified
                 .iter()
-                .map(|(_, _, q)| q.clone())
+                .map(|e| e.high_qc.clone())
                 .max_by_key(|q| q.round.0)
                 .unwrap_or_else(QuorumCert::genesis);
-            let tc = TimeoutCert {
-                round: t.round,
-                agg,
-                high_qc: best_high_qc.clone(),
+            let signed: Vec<(NodeId, TimeoutInfo, Vec<u8>)> = verified
+                .iter()
+                .map(|e| (e.sig.signer, e.info, e.sig.sig.clone()))
+                .collect();
+            let Some(tc) = aggregate_timeout_cert(
+                &self.vset,
+                self.epoch,
+                round,
+                &signed,
+                best_high_qc.clone(),
+            ) else {
+                self.timeouts.insert(round, entries);
+                return out;
             };
             // Keep the proposal parent and the TC's certified high-QC in lockstep.
-            // `process_qc` above normally already installed this value, but an
-            // equal-round certificate can arrive in a different order; assigning
-            // the selected TC value here makes the next leader's parent explicit.
             if best_high_qc.round >= self.high_qc.round {
                 self.high_qc = best_high_qc;
             }
-            self.tc_formed.insert(t.round, ());
+            self.tc_formed.insert(round, ());
+            self.timeouts.insert(round, entries);
             // Adopt as high_tc only if it is the freshest TC seen (monotonic, like
-            // high_qc): a late TC for an older round must not clobber a newer one,
-            // which would make make_proposal emit a non-consecutive proposal carrying
-            // a stale TC that peers reject under the round-proof — burning a view.
+            // high_qc): a late TC for an older round must not clobber a newer one.
             if self.high_tc.as_ref().is_none_or(|h| tc.round > h.round) {
                 self.high_tc = Some(tc);
             }
-            self.advance_round(Round(t.round.0 + 1), RoundExit::TimedOut, &mut out);
+            self.advance_round(Round(round.0 + 1), RoundExit::TimedOut, &mut out);
+            return out;
         }
+        self.timeouts.insert(round, entries);
         out
+    }
+
+    /// Batch-verify the unverified timeouts of one round, grouped by signed
+    /// statement, dropping invalid ones.
+    fn settle_timeouts(&self, entries: &mut Vec<CollectedTimeout>) {
+        let mut statements: Vec<TimeoutInfo> = entries
+            .iter()
+            .filter(|e| !e.sig.verified)
+            .map(|e| e.info)
+            .collect();
+        statements.sort();
+        statements.dedup();
+        for info in statements {
+            let mut group: Vec<CollectedSig> = entries
+                .iter()
+                .filter(|e| e.info == info && !e.sig.verified)
+                .map(|e| e.sig.clone())
+                .collect();
+            self.settle_same_message(
+                Domain::Timeout,
+                &timeout_digest(&self.chain, &info),
+                &mut group,
+            );
+            entries.retain_mut(|e| {
+                if e.info != info || e.sig.verified {
+                    return true;
+                }
+                match group.iter().find(|g| g.signer == e.sig.signer) {
+                    Some(_) => {
+                        e.sig.verified = true;
+                        true
+                    }
+                    None => false,
+                }
+            });
+        }
+    }
+
+    /// Record a QC encoding as verified (bounded FIFO).
+    pub(crate) fn remember_verified_qc(&mut self, qc: &QuorumCert) {
+        let id = blake3_id(qc);
+        if self.verified_qcs.contains(&id) {
+            return;
+        }
+        if self.verified_qcs.len() >= VERIFIED_QC_CACHE {
+            self.verified_qcs.pop_front();
+        }
+        self.verified_qcs.push_back(id);
+    }
+
+    /// Verify a non-genesis QC of this epoch, using the verification cache.
+    pub(crate) fn qc_verified(&mut self, qc: &QuorumCert) -> bool {
+        if self.verified_qcs.contains(&blake3_id(qc)) {
+            return true;
+        }
+        let ok = verify_agg(
+            &qc.agg,
+            &self.vote_message(&qc.block_id, qc.round),
+            Domain::Vote,
+            &self.vset,
+        )
+        .is_ok();
+        if ok {
+            self.remember_verified_qc(qc);
+        }
+        ok
     }
 }
 

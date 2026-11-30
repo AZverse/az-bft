@@ -77,12 +77,15 @@ fn consensus_scheme_documentation_matches_the_implemented_boundary() {
     let cert =
         fs::read_to_string(root.join("crates/azbft-types/src/cert.rs")).expect("read cert source");
 
-    assert!(state.contains("QC forming scheme"));
-    assert!(state.contains("Compatibility constructors form secp256k1 QCs"));
-    assert!(state.contains("Timeout votes and TCs always use secp256k1"));
-    assert!(bls.contains("BLS aggregate signatures are wired into QC formation"));
-    assert!(!bls.contains("not wired into QC / cert formation"));
-    assert!(cert.contains("QC forming scheme"));
+    // Votes and timeouts are signed with the BLS vote key and every
+    // certificate is a BLS aggregate over a signer bitmap.
+    assert!(state.contains("BLS vote-key signature"));
+    assert!(!state.contains("Timeout votes and TCs always use secp256k1"));
+    assert!(!state.contains("AggScheme"));
+    assert!(bls.contains("BLS aggregate signatures are wired into QC and TC formation"));
+    assert!(cert.contains("signer bitmap"));
+    assert!(cert.contains("high_qc_round"));
+    assert!(!cert.contains("Secp("));
 }
 
 fn path_identifies_monad_vendor_tree(path: &Path) -> bool {

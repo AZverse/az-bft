@@ -13,10 +13,16 @@ mod transcript;
 mod world;
 
 pub use adversary::DevnetFault;
-pub use conformance::{build_fixture_set, FixtureArtifact, FixtureError};
+pub use conformance::{build_fixture_set, fixture_chain, FixtureArtifact, FixtureError};
 pub use transcript::{DevnetTranscript, FinalizedRecord, TRANSCRIPT_VERSION};
 
 /// Canonical mock payload for a logical consensus round.
+/// The genesis hash of the deterministic devnet with `seed`, bound into every
+/// consensus signature of that devnet.
+pub fn devnet_chain(seed: u64) -> azbft_types::Hash {
+    azbft_types::blake3_id(&(b"azbft-devnet-genesis".to_vec(), seed))
+}
+
 pub fn payload_for_round(round: azbft_types::Round) -> Vec<u8> {
     round.0.to_le_bytes().to_vec()
 }

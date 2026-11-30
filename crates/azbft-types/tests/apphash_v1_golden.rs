@@ -1,4 +1,6 @@
-use azbft_types::{AggSig, AppHashCertV1, AppHashStatementV1, AppHashVoteV1, BlsAgg, Hash, NodeId};
+use azbft_types::{
+    AppHashCertV1, AppHashStatementV1, AppHashVoteV1, BlsAgg, Hash, NodeId, SignerBitmap,
+};
 
 fn statement() -> AppHashStatementV1 {
     AppHashStatementV1 {
@@ -52,11 +54,11 @@ fn app_hash_vote_and_certificate_v1_roundtrip_borsh() {
     );
 
     for agg in [
-        AggSig::Secp(vec![(NodeId([1; 20]), vec![9; 64])]),
-        AggSig::Bls(BlsAgg {
+        BlsAgg::empty(),
+        BlsAgg {
             agg_sig: [0xab; 96],
-            signers: vec![NodeId([1; 20]), NodeId([2; 20])],
-        }),
+            signers: SignerBitmap::from_indices(4, [1, 2]).unwrap(),
+        },
     ] {
         let cert = AppHashCertV1 {
             statement: statement.clone(),

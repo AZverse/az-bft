@@ -5,7 +5,7 @@
 //! `(height, app_hash)` forms an [`AppHashCert`]. Conflicting app hashes at the
 //! same height are detectable execution divergence.
 
-use crate::cert::AggSig;
+use crate::cert::BlsAgg;
 use crate::ids::{blake3_id, Hash, NodeId};
 use crate::validator::ValidatorSet;
 use borsh::{BorshDeserialize, BorshSerialize};
@@ -58,7 +58,7 @@ pub struct AppHashVoteV1 {
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
 pub struct AppHashCertV1 {
     pub statement: AppHashStatementV1,
-    pub agg: AggSig,
+    pub agg: BlsAgg,
 }
 
 /// Maximum certificates an app-hash retrieval response may carry.

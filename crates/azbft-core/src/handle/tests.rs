@@ -1,43 +1,151 @@
 use super::*;
 use crate::command::Command;
 use crate::state::{ConsensusCore, Signer};
-use azbft_crypto::keypair::Keypair;
+use azbft_crypto::test_keys::TestValidator;
 
-/// A `Signer` that wraps one validator keypair. Signing stays deterministic
-/// (ECDSA-over-prehash), so the core remains a pure transition.
-struct TestSigner(Keypair);
-impl Signer for TestSigner {
-    fn sign(&self, d: Domain, msg: &[u8]) -> Vec<u8> {
-        self.0.sign(d, msg)
+/// The genesis hash every test core binds into its signatures.
+const CHAIN: Hash = Hash([0xa5; 32]);
+
+/// A test identity: the secp256k1 identity key and the BLS vote key of one
+/// seed. `sign` follows the protocol's key roles: votes and timeouts use the
+/// BLS vote key, everything else (proposals, operator authorizations) the
+/// secp256k1 key.
+#[derive(Clone)]
+struct Kp(TestValidator);
+impl Kp {
+    fn from_seed(seed: u64) -> Self {
+        Kp(TestValidator::from_seed(seed))
     }
     fn node_id(&self) -> NodeId {
         self.0.node_id()
     }
+    fn pubkey_bytes(&self) -> Vec<u8> {
+        self.0.secp.pubkey_bytes()
+    }
+    fn sign(&self, d: Domain, msg: &[u8]) -> Vec<u8> {
+        match d {
+            Domain::Vote | Domain::Timeout => self.0.sign_bls(d, msg),
+            _ => self.0.secp.sign(d, msg),
+        }
+    }
+    fn member(&self, stake: u64) -> Member {
+        self.0.member(stake)
+    }
+}
+
+/// A `Signer` over one test identity. Signing stays deterministic, so the core
+/// remains a pure transition.
+struct TestSigner(Kp);
+impl Signer for TestSigner {
+    fn sign(&self, d: Domain, msg: &[u8]) -> Vec<u8> {
+        self.0 .0.secp.sign(d, msg)
+    }
+    fn node_id(&self) -> NodeId {
+        self.0.node_id()
+    }
+    fn sign_bls(&self, d: Domain, msg: &[u8]) -> Vec<u8> {
+        self.0 .0.sign_bls(d, msg)
+    }
+    fn bls_public_key(&self) -> Vec<u8> {
+        self.0 .0.bls.public().to_bytes().to_vec()
+    }
+}
+
+/// A validator set built from `(node_id, secp pubkey, stake)` tuples of test
+/// identities (seeds 1..=16), each given its BLS key and proof of possession.
+fn vset_from(members: Vec<(NodeId, Vec<u8>, u64)>) -> ValidatorSet {
+    ValidatorSet::new_members(
+        members
+            .into_iter()
+            .map(|(id, _, stake)| {
+                (1..=16u64)
+                    .map(Kp::from_seed)
+                    .find(|k| k.node_id() == id)
+                    .expect("a test identity")
+                    .member(stake)
+            })
+            .collect(),
+    )
+}
+
+/// The validator set of [`validators`], built once.
+fn default_vset() -> ValidatorSet {
+    static VSET: std::sync::OnceLock<ValidatorSet> = std::sync::OnceLock::new();
+    VSET.get_or_init(|| validators().1).clone()
 }
 
 /// 4 validators (seeds 1..=4), each stake 1 -> quorum = 3.
-fn validators() -> (Vec<Keypair>, ValidatorSet) {
-    let kps: Vec<Keypair> = (1..=4u64).map(Keypair::from_seed).collect();
+fn validators() -> (Vec<Kp>, ValidatorSet) {
+    let kps: Vec<Kp> = (1..=4u64).map(Kp::from_seed).collect();
     let members = kps
         .iter()
         .map(|k| (k.node_id(), k.pubkey_bytes(), 1u64))
         .collect();
-    (kps, ValidatorSet::new(members))
+    (kps, vset_from(members))
 }
 
 /// Index into `kps` of the keypair whose node_id == `id`. (The validator
 /// set sorts by NodeId, so leader(round) is *not* seed order — resolve the
 /// real keypair this way.)
-fn kp_of(kps: &[Keypair], id: NodeId) -> &Keypair {
+fn kp_of(kps: &[Kp], id: NodeId) -> &Kp {
     kps.iter().find(|k| k.node_id() == id).expect("known node")
 }
 
 /// Build a core whose identity is the validator at `me_idx` (validators are
 /// seeded `1..=4`, so seed `1 + me_idx` reproduces that validator's key).
 fn core_as(vset: &ValidatorSet, me_idx: usize) -> ConsensusCore {
-    let signer = TestSigner(Keypair::from_seed(1 + me_idx as u64));
-    let operator_pk = Keypair::from_seed(999_999).pubkey_bytes();
-    ConsensusCore::with_signer(0, vset.clone(), 100, Box::new(signer), operator_pk)
+    let signer = TestSigner(Kp::from_seed(1 + me_idx as u64));
+    let operator_pk = Kp::from_seed(999_999).pubkey_bytes();
+    ConsensusCore::with_signer(CHAIN, 0, vset.clone(), 100, Box::new(signer), operator_pk)
+}
+
+/// The epoch-0 vote digest on the test chain.
+fn vd(block_id: &Hash, round: Round) -> Hash {
+    vote_digest(&CHAIN, 0, block_id, round)
+}
+
+/// An unsigned timeout of `sender` for `round` reporting `high_qc`.
+fn timeout_msg(epoch: u64, round: Round, high_qc: QuorumCert, sender: NodeId) -> Timeout {
+    Timeout {
+        info: TimeoutInfo {
+            epoch,
+            round,
+            high_qc_round: high_qc.round,
+            high_tip_round: Round(0),
+        },
+        high_qc,
+        sender,
+    }
+}
+
+/// A timeout certificate for `(epoch, round)` signed by the first `take`
+/// identities of `kps`, each reporting `high_qc`.
+fn tc_from(
+    kps: &[Kp],
+    vset: &ValidatorSet,
+    epoch: u64,
+    round: Round,
+    high_qc: &QuorumCert,
+    take: usize,
+) -> TimeoutCert {
+    let entries: Vec<(NodeId, TimeoutInfo, Vec<u8>)> = kps
+        .iter()
+        .take(take)
+        .map(|k| {
+            let t = timeout_msg(epoch, round, high_qc.clone(), k.node_id());
+            (
+                k.node_id(),
+                t.info,
+                k.sign(Domain::Timeout, &timeout_digest(&CHAIN, &t.info).0),
+            )
+        })
+        .collect();
+    aggregate_timeout_cert(vset, epoch, round, &entries, high_qc.clone()).expect("tc")
+}
+
+/// Aggregate `(signer, sig)` pairs over `vset` into a QC aggregate.
+fn agg_of(vset: &ValidatorSet, sigs: &[(NodeId, Vec<u8>)]) -> BlsAgg {
+    aggregate(vset, sigs).expect("aggregate")
 }
 
 fn handle_payload_ready(
@@ -98,16 +206,11 @@ fn armed_timer(out: &[Command], round: Round) -> Option<u64> {
 /// Drive `round` to a timeout certificate: the local timer fires, then a
 /// quorum of peer timeouts for the same round forms the TC that carries us
 /// into `round + 1`. Returns the commands emitted when entering that round.
-fn time_out_round(core: &mut ConsensusCore, kps: &[Keypair], round: Round) -> Vec<Command> {
+fn time_out_round(core: &mut ConsensusCore, kps: &[Kp], round: Round) -> Vec<Command> {
     core.handle(Event::LocalTimeout(round), 0);
     let mut out = Vec::new();
     for kp in kps.iter().take(3) {
-        let timeout = Timeout {
-            epoch: 0,
-            round,
-            high_qc: QuorumCert::genesis(),
-            sender: kp.node_id(),
-        };
+        let timeout = timeout_msg(0, round, QuorumCert::genesis(), kp.node_id());
         out = core.handle(Event::RemoteTimeout(sign_timeout(kp, &timeout)), 0);
     }
     assert_eq!(
@@ -233,8 +336,8 @@ fn block_round1(leader: NodeId, payload: &[u8]) -> Block {
 }
 
 /// Sign a proposal as its author (Domain::Proposal over borsh(proposal)).
-fn sign_proposal(author: &Keypair, prop: &Proposal) -> Signed<Proposal> {
-    let sig = author.sign(Domain::Proposal, &borsh::to_vec(prop).expect("borsh"));
+fn sign_proposal(author: &Kp, prop: &Proposal) -> Signed<Proposal> {
+    let sig = author.sign(Domain::Proposal, &proposal_signing_bytes(&CHAIN, prop));
     Signed {
         inner: prop.clone(),
         sig,
@@ -242,8 +345,8 @@ fn sign_proposal(author: &Keypair, prop: &Proposal) -> Signed<Proposal> {
 }
 
 /// Sign a vote as its voter (Domain::Vote over vote_digest(block_id, round)).
-fn sign_vote(voter: &Keypair, vote: &Vote) -> Signed<Vote> {
-    let sig = voter.sign(Domain::Vote, &vote_digest(&vote.block_id, vote.round).0);
+fn sign_vote(voter: &Kp, vote: &Vote) -> Signed<Vote> {
+    let sig = voter.sign(Domain::Vote, &vd(&vote.block_id, vote.round).0);
     Signed {
         inner: vote.clone(),
         sig,
@@ -251,8 +354,8 @@ fn sign_vote(voter: &Keypair, vote: &Vote) -> Signed<Vote> {
 }
 
 /// Sign a timeout as its sender (Domain::Timeout over timeout_digest(epoch, round)).
-fn sign_timeout(sender: &Keypair, t: &Timeout) -> Signed<Timeout> {
-    let sig = sender.sign(Domain::Timeout, &timeout_digest(t.epoch, t.round).0);
+fn sign_timeout(sender: &Kp, t: &Timeout) -> Signed<Timeout> {
+    let sig = sender.sign(Domain::Timeout, &timeout_digest(&CHAIN, &t.info).0);
     Signed {
         inner: t.clone(),
         sig,
@@ -401,21 +504,8 @@ fn nonconsecutive_round_needs_valid_tc() {
 
     // A valid TC for round 9: quorum of Domain::Timeout sigs over blake3(9).
     let tc_round = Round(9);
-    let tc_sigs: Vec<(NodeId, Vec<u8>)> = kps
-        .iter()
-        .take(3)
-        .map(|k| {
-            (
-                k.node_id(),
-                k.sign(Domain::Timeout, &timeout_digest(0, tc_round).0),
-            )
-        })
-        .collect();
-    let valid_tc = TimeoutCert {
-        round: tc_round,
-        agg: SecpMultiSig::aggregate(&tc_sigs),
-        high_qc: pqc.clone(),
-    };
+    let tc_sigs_take = 3;
+    let valid_tc = tc_from(&kps, &vset, 0, tc_round, &pqc.clone(), tc_sigs_take);
 
     // Non-consecutive proposal: parent_qc at round 3, block at round 10.
     let l10 = vset.leader(Round(10));
@@ -474,11 +564,8 @@ fn nonconsecutive_round_needs_valid_tc() {
     // (3) The same valid timeout aggregate cannot justify extending a QC
     // other than the TC's own high-QC. Before the parent-binding guard this
     // was voted and could finalize a sibling after a view change.
-    let mismatched_tc = TimeoutCert {
-        round: tc_round,
-        agg: valid_tc.agg.clone(),
-        high_qc: QuorumCert::genesis(),
-    };
+    let mut mismatched_tc = valid_tc.clone();
+    mismatched_tc.high_qc = QuorumCert::genesis();
     let mut core3 = core_as(&vset, me10);
     core3.tree.insert(x);
     let out3 = core3.handle(
@@ -519,21 +606,8 @@ fn nonconsecutive_round_with_subquorum_tc_is_not_voted() {
     let pqc = qc_over(x_id, Round(3), &kps);
     let tc_round = Round(9);
     // Only 2 timeout sigs — below quorum (3) — so verify_agg fails.
-    let tc_sigs: Vec<(NodeId, Vec<u8>)> = kps
-        .iter()
-        .take(2)
-        .map(|k| {
-            (
-                k.node_id(),
-                k.sign(Domain::Timeout, &timeout_digest(0, tc_round).0),
-            )
-        })
-        .collect();
-    let bad_tc = TimeoutCert {
-        round: tc_round,
-        agg: SecpMultiSig::aggregate(&tc_sigs),
-        high_qc: pqc.clone(),
-    };
+    let tc_sigs_take = 2;
+    let bad_tc = tc_from(&kps, &vset, 0, tc_round, &pqc.clone(), tc_sigs_take);
     let l10 = vset.leader(Round(10));
     let me10 = kps.iter().position(|k| k.node_id() != l10).unwrap();
     let b10 = Block {
@@ -574,14 +648,14 @@ fn cross_epoch_tc_replay_is_rejected() {
     let mut x = block_round1(vset.leader(Round(1)), b"x");
     x.epoch = 1;
     let x_id = x.id();
-    let pqc = qc_over(x_id, Round(3), &kps);
+    let pqc = qc_over_in(1, x_id, Round(3), &kps);
     let l10 = vset.leader(Round(10));
     let me10 = kps.iter().position(|k| k.node_id() != l10).unwrap();
     // A core running in EPOCH 1 (as a replica).
     let core_epoch1 = |me_idx: usize| {
-        let signer = TestSigner(Keypair::from_seed(1 + me_idx as u64));
-        let operator_pk = Keypair::from_seed(999_999).pubkey_bytes();
-        ConsensusCore::with_signer(1, vset.clone(), 100, Box::new(signer), operator_pk)
+        let signer = TestSigner(Kp::from_seed(1 + me_idx as u64));
+        let operator_pk = Kp::from_seed(999_999).pubkey_bytes();
+        ConsensusCore::with_signer(CHAIN, 1, vset.clone(), 100, Box::new(signer), operator_pk)
     };
     let block_epoch1 = || Block {
         header_version: BLOCK_HEADER_VERSION_V2,
@@ -594,23 +668,7 @@ fn cross_epoch_tc_replay_is_rejected() {
         author: l10,
         reconfig: None,
     };
-    let tc_for_epoch = |e: u64| {
-        let sigs: Vec<(NodeId, Vec<u8>)> = kps
-            .iter()
-            .take(3)
-            .map(|k| {
-                (
-                    k.node_id(),
-                    k.sign(Domain::Timeout, &timeout_digest(e, Round(9)).0),
-                )
-            })
-            .collect();
-        TimeoutCert {
-            round: Round(9),
-            agg: SecpMultiSig::aggregate(&sigs),
-            high_qc: pqc.clone(),
-        }
-    };
+    let tc_for_epoch = |e: u64| tc_from(&kps, &vset, e, Round(9), &pqc, 3);
 
     // Replay an epoch-0 TC in epoch 1 -> rejected (no vote).
     let mut core = core_epoch1(me10);
@@ -804,12 +862,7 @@ fn quorum_of_timeouts_forms_tc_and_advances_round() {
 
     // 3 valid round-1 timeouts, each carrying the genesis high_qc.
     for k in kps.iter().take(3) {
-        let t = Timeout {
-            epoch: 0,
-            round: Round(1),
-            high_qc: QuorumCert::genesis(),
-            sender: k.node_id(),
-        };
+        let t = timeout_msg(0, Round(1), QuorumCert::genesis(), k.node_id());
         let _ = core.handle(Event::RemoteTimeout(sign_timeout(k, &t)), 0);
     }
     assert_eq!(
@@ -911,7 +964,7 @@ fn validators_behind_a_round_another_left_catch_up_on_its_answer() {
                 _ => None,
             })
             .expect("the stale timeout is answered");
-        assert_eq!(answer.inner.round, round);
+        assert_eq!(answer.inner.info.round, round);
         let _ = cores[index].handle(Event::RemoteTimeout(answer), 0);
         assert_eq!(
             cores[index].round(),
@@ -987,7 +1040,7 @@ fn split_restart_rounds_converge_after_f_plus_one_future_timeouts() {
             !commands.iter().any(|command| matches!(
                 command,
                 Command::Broadcast(ConsensusMessage::Timeout(timeout))
-                    if timeout.inner.round == higher_round
+                    if timeout.inner.info.round == higher_round
             )),
             "one future timeout must not pull a validator into its round: {commands:?}"
         );
@@ -1003,7 +1056,7 @@ fn split_restart_rounds_converge_after_f_plus_one_future_timeouts() {
             matches!(
                 command,
                 Command::Broadcast(ConsensusMessage::Timeout(timeout))
-                    if timeout.inner.round == higher_round
+                    if timeout.inner.info.round == higher_round
                         && timeout.inner.sender == core.me()
             )
         });
@@ -1061,7 +1114,7 @@ fn local_timeout_for_current_round_broadcasts_timeout() {
     // core starts in round 1; a LocalTimeout(1) should broadcast a Timeout.
     let out = core.handle(Event::LocalTimeout(Round(1)), 0);
     let bcast = out.iter().any(
-            |c| matches!(c, Command::Broadcast(ConsensusMessage::Timeout(st)) if st.inner.round == Round(1)),
+            |c| matches!(c, Command::Broadcast(ConsensusMessage::Timeout(st)) if st.inner.info.round == Round(1)),
         );
     assert!(
         bcast,
@@ -1154,7 +1207,7 @@ fn proposal_from_wrong_epoch_is_dropped() {
         block: b,
         last_round_tc: None,
     };
-    let sig = kps[li].sign(Domain::Proposal, &borsh::to_vec(&prop).unwrap());
+    let sig = kps[li].sign(Domain::Proposal, &proposal_signing_bytes(&CHAIN, &prop));
     let cmds = core.handle(Event::Proposal(Signed { inner: prop, sig }), 0);
     assert!(
         cmds.is_empty(),
@@ -1173,19 +1226,19 @@ fn epoch_ending_rejects_ordinary_blocks_past_plus_one() {
     // Simulate "a reconfig block was certified at round 1". The locked
     // value is deliberately present, proving an ordinary proposal cannot
     // exploit the retry exception.
-    let next = ValidatorSet::new(
+    let next = vset_from(
         kps.iter()
             .take(3)
             .map(|k| (k.node_id(), k.pubkey_bytes(), 1u64))
             .collect(),
     );
-    let operator = Keypair::from_seed(999_999);
+    let operator = Kp::from_seed(999_999);
     core.pending_reconfig = Some(Reconfig {
         next_set: next.clone(),
         evidence: vec![],
         operator_sig: Some(operator.sign(
             Domain::Reconfig,
-            &azbft_types::reconfig_signing_bytes(&next, 0),
+            &azbft_types::reconfig_signing_bytes(&CHAIN, &next, 0),
         )),
         jail: None,
     });
@@ -1202,26 +1255,20 @@ fn epoch_ending_rejects_ordinary_blocks_past_plus_one() {
     // non-consecutive round needs a TC); otherwise the round-proof gate — not
     // the epoch-ending cap under test — would suppress the vote, making this
     // test vacuous.
-    let tc2_sigs: Vec<(NodeId, Vec<u8>)> = kps
-        .iter()
-        .take(3)
-        .map(|k| {
-            (
-                k.node_id(),
-                k.sign(Domain::Timeout, &timeout_digest(0, Round(2)).0),
-            )
-        })
-        .collect();
-    let tc2 = TimeoutCert {
-        round: Round(2),
-        agg: SecpMultiSig::aggregate(&tc2_sigs),
-        high_qc: QuorumCert::genesis(),
-    };
+    let tc2_sigs_take = 3;
+    let tc2 = tc_from(
+        &kps,
+        &vset,
+        0,
+        Round(2),
+        &QuorumCert::genesis(),
+        tc2_sigs_take,
+    );
     let prop = Proposal {
         block: b3,
         last_round_tc: Some(tc2),
     };
-    let sig = kps[l3i].sign(Domain::Proposal, &borsh::to_vec(&prop).unwrap());
+    let sig = kps[l3i].sign(Domain::Proposal, &proposal_signing_bytes(&CHAIN, &prop));
     let cmds = core.handle(Event::Proposal(Signed { inner: prop, sig }), 0);
     assert!(
         !cmds
@@ -1235,19 +1282,19 @@ fn epoch_ending_rejects_ordinary_blocks_past_plus_one() {
 fn epoch_ending_votes_for_the_exact_locked_retry_after_timeout() {
     let (kps, vset) = validators();
     let mut core = core_as(&vset, 0);
-    let next = ValidatorSet::new(
+    let next = vset_from(
         kps.iter()
             .take(3)
             .map(|k| (k.node_id(), k.pubkey_bytes(), 1u64))
             .collect(),
     );
-    let operator = Keypair::from_seed(999_999);
+    let operator = Kp::from_seed(999_999);
     let locked = Reconfig {
         next_set: next.clone(),
         evidence: vec![],
         operator_sig: Some(operator.sign(
             Domain::Reconfig,
-            &azbft_types::reconfig_signing_bytes(&next, 0),
+            &azbft_types::reconfig_signing_bytes(&CHAIN, &next, 0),
         )),
         jail: None,
     };
@@ -1255,16 +1302,7 @@ fn epoch_ending_votes_for_the_exact_locked_retry_after_timeout() {
     core.epoch_ending_round = Some(Round(1));
 
     let leader3 = vset.leader(Round(3));
-    let tc2_sigs: Vec<(NodeId, Vec<u8>)> = kps
-        .iter()
-        .take(3)
-        .map(|key| {
-            (
-                key.node_id(),
-                key.sign(Domain::Timeout, &timeout_digest(0, Round(2)).0),
-            )
-        })
-        .collect();
+    let tc2_sigs_take = 3;
     let proposal = Proposal {
         block: Block {
             header_version: BLOCK_HEADER_VERSION_V2,
@@ -1277,11 +1315,14 @@ fn epoch_ending_votes_for_the_exact_locked_retry_after_timeout() {
             author: leader3,
             reconfig: Some(locked),
         },
-        last_round_tc: Some(TimeoutCert {
-            round: Round(2),
-            agg: SecpMultiSig::aggregate(&tc2_sigs),
-            high_qc: QuorumCert::genesis(),
-        }),
+        last_round_tc: Some(tc_from(
+            &kps,
+            &vset,
+            0,
+            Round(2),
+            &QuorumCert::genesis(),
+            tc2_sigs_take,
+        )),
     };
     let commands = core.handle(
         Event::Proposal(sign_proposal(kp_of(&kps, leader3), &proposal)),
@@ -1303,19 +1344,19 @@ fn timed_out_boundary_retry_produces_an_existing_wire_epoch_change_cert() {
         .position(|key| key.node_id() != vset.leader(Round(1)))
         .expect("a replica exists");
     let mut core = core_as(&vset, me_idx);
-    let next = ValidatorSet::new(
+    let next = vset_from(
         kps.iter()
             .take(3)
             .map(|key| (key.node_id(), key.pubkey_bytes(), 1u64))
             .collect(),
     );
-    let operator = Keypair::from_seed(999_999);
+    let operator = Kp::from_seed(999_999);
     let locked = Reconfig {
         next_set: next.clone(),
         evidence: vec![],
         operator_sig: Some(operator.sign(
             Domain::Reconfig,
-            &azbft_types::reconfig_signing_bytes(&next, 0),
+            &azbft_types::reconfig_signing_bytes(&CHAIN, &next, 0),
         )),
         jail: None,
     };
@@ -1336,16 +1377,7 @@ fn timed_out_boundary_retry_produces_an_existing_wire_epoch_change_cert() {
     // R2 times out. R3 is justified by TC(R2), extends QC(R1), and carries
     // the exact same locked transition rather than an ordinary old-epoch block.
     let _ = core.handle(Event::LocalTimeout(Round(2)), 2);
-    let timeout_signatures: Vec<(NodeId, Vec<u8>)> = kps
-        .iter()
-        .take(3)
-        .map(|key| {
-            (
-                key.node_id(),
-                key.sign(Domain::Timeout, &timeout_digest(0, Round(2)).0),
-            )
-        })
-        .collect();
+    let timeout_signatures_take = 3;
     let retry = Proposal {
         block: Block {
             header_version: BLOCK_HEADER_VERSION_V2,
@@ -1358,11 +1390,14 @@ fn timed_out_boundary_retry_produces_an_existing_wire_epoch_change_cert() {
             author: vset.leader(Round(3)),
             reconfig: Some(locked.clone()),
         },
-        last_round_tc: Some(TimeoutCert {
-            round: Round(2),
-            agg: SecpMultiSig::aggregate(&timeout_signatures),
-            high_qc: first_qc,
-        }),
+        last_round_tc: Some(tc_from(
+            &kps,
+            &vset,
+            0,
+            Round(2),
+            &first_qc,
+            timeout_signatures_take,
+        )),
     };
     let retry_block = retry.block.clone();
     let retry_delivery = core.handle(
@@ -1435,7 +1470,7 @@ fn timed_out_boundary_retry_produces_an_existing_wire_epoch_change_cert() {
         child_block: exact.child.clone(),
         commit_qc: exact.commit_qc.clone(),
     };
-    assert!(crate::verify_epoch_change_cert(&ecc, &vset, 0));
+    assert!(crate::verify_epoch_change_cert(&CHAIN, &ecc, &vset, 0));
     assert!(
         commands.iter().all(|command| !matches!(
             command,
@@ -1476,16 +1511,16 @@ fn first_proposal_carries_staged_reconfig() {
     let leader1 = vset.leader(Round(1));
     let me_idx = kps.iter().position(|k| k.node_id() == leader1).unwrap();
     let mut core = core_as(&vset, me_idx); // me = leader(1)
-    let next = ValidatorSet::new(
+    let next = vset_from(
         kps.iter()
             .take(3)
             .map(|k| (k.node_id(), k.pubkey_bytes(), 1u64))
             .collect(),
     );
-    let op = Keypair::from_seed(999_999);
+    let op = Kp::from_seed(999_999);
     let sig = op.sign(
         Domain::Reconfig,
-        &azbft_types::reconfig_signing_bytes(&next, 0),
+        &azbft_types::reconfig_signing_bytes(&CHAIN, &next, 0),
     );
     let _ = core.handle(Event::RequestReconfig(next.clone(), sig), 0); // stage
     let _ = core.start();
@@ -1510,16 +1545,16 @@ fn uncertified_reconfig_proposal_keeps_pending_request_retryable() {
         .position(|k| k.node_id() == leader1)
         .expect("round-1 leader belongs to the validator set");
     let mut core = core_as(&vset, me_idx);
-    let next = ValidatorSet::new(
+    let next = vset_from(
         kps.iter()
             .take(3)
             .map(|k| (k.node_id(), k.pubkey_bytes(), 1u64))
             .collect(),
     );
-    let operator = Keypair::from_seed(999_999);
+    let operator = Kp::from_seed(999_999);
     let signature = operator.sign(
         Domain::Reconfig,
-        &azbft_types::reconfig_signing_bytes(&next, 0),
+        &azbft_types::reconfig_signing_bytes(&CHAIN, &next, 0),
     );
     let _ = core.handle(Event::RequestReconfig(next.clone(), signature.clone()), 0);
     let _ = core.start();
@@ -1580,16 +1615,16 @@ fn uncertified_reconfig_proposal_keeps_pending_request_retryable() {
 fn only_certified_reconfig_sets_ending_guard_and_clears_pending() {
     let (kps, vset) = validators();
     let mut core = core_as(&vset, 0);
-    let next = ValidatorSet::new(
+    let next = vset_from(
         kps.iter()
             .take(3)
             .map(|k| (k.node_id(), k.pubkey_bytes(), 1u64))
             .collect(),
     );
-    let operator = Keypair::from_seed(999_999);
+    let operator = Kp::from_seed(999_999);
     let signature = operator.sign(
         Domain::Reconfig,
-        &azbft_types::reconfig_signing_bytes(&next, 0),
+        &azbft_types::reconfig_signing_bytes(&CHAIN, &next, 0),
     );
     let reconfig = Reconfig {
         next_set: next.clone(),
@@ -1641,16 +1676,16 @@ fn leader_reemits_locked_reconfig_once_epoch_is_ending() {
     let leader1 = vset.leader(Round(1));
     let me_idx = kps.iter().position(|k| k.node_id() == leader1).unwrap();
     let mut core = core_as(&vset, me_idx);
-    let next = ValidatorSet::new(
+    let next = vset_from(
         kps.iter()
             .take(3)
             .map(|k| (k.node_id(), k.pubkey_bytes(), 1u64))
             .collect(),
     );
-    let op = Keypair::from_seed(999_999);
+    let op = Kp::from_seed(999_999);
     let sig = op.sign(
         Domain::Reconfig,
-        &azbft_types::reconfig_signing_bytes(&next, 0),
+        &azbft_types::reconfig_signing_bytes(&CHAIN, &next, 0),
     );
     let _ = core.handle(Event::RequestReconfig(next, sig), 0);
     core.epoch_ending_round = Some(Round(1));
@@ -1668,21 +1703,38 @@ fn leader_reemits_locked_reconfig_once_epoch_is_ending() {
 
 // ---- Block sync application: SyncApply ----
 
-fn qc_over(block_id: Hash, round: Round, kps: &[Keypair]) -> QuorumCert {
+/// A QC of the first three of `kps` over an epoch-`epoch` block.
+fn qc_over_in(epoch: u64, block_id: Hash, round: Round, kps: &[Kp]) -> QuorumCert {
     let sigs: Vec<(NodeId, Vec<u8>)> = kps
         .iter()
         .take(3)
         .map(|k| {
             (
                 k.node_id(),
-                k.sign(Domain::Vote, &vote_digest(&block_id, round).0),
+                k.sign(
+                    Domain::Vote,
+                    &vote_digest(&CHAIN, epoch, &block_id, round).0,
+                ),
             )
         })
         .collect();
     QuorumCert {
         block_id,
         round,
-        agg: SecpMultiSig::aggregate(&sigs),
+        agg: agg_of(&default_vset(), &sigs),
+    }
+}
+
+fn qc_over(block_id: Hash, round: Round, kps: &[Kp]) -> QuorumCert {
+    let sigs: Vec<(NodeId, Vec<u8>)> = kps
+        .iter()
+        .take(3)
+        .map(|k| (k.node_id(), k.sign(Domain::Vote, &vd(&block_id, round).0)))
+        .collect();
+    QuorumCert {
+        block_id,
+        round,
+        agg: agg_of(&default_vset(), &sigs),
     }
 }
 
@@ -1998,7 +2050,7 @@ fn commit_commands_carry_linked_certs() {
     let tail = committed[2];
     assert!(tail.two_chain, "batch tail is a real 2-chain");
     assert!(
-        crate::verify_commit_cert(&tail.cert, &vset),
+        crate::verify_commit_cert(&CHAIN, &tail.cert, &vset),
         "tail cert must verify as a 2-chain commit"
     );
 
@@ -2058,9 +2110,10 @@ fn core_restored(
     me_idx: usize,
     restored: Option<(Round, Round)>,
 ) -> ConsensusCore {
-    let signer = TestSigner(Keypair::from_seed(1 + me_idx as u64));
-    let operator_pk = Keypair::from_seed(999_999).pubkey_bytes();
+    let signer = TestSigner(Kp::from_seed(1 + me_idx as u64));
+    let operator_pk = Kp::from_seed(999_999).pubkey_bytes();
     ConsensusCore::with_signer_restored(
+        CHAIN,
         0,
         vset.clone(),
         100,
@@ -2394,9 +2447,8 @@ fn no_double_vote_after_restore() {
 fn no_lock_break_after_restore() {
     let (kps, vset) = validators();
     // Collector = leader(2), so feeding round-1 votes forms QC(b1) and runs
-    // process_qc, which raises preferred_round to b1.parent_qc.round... which
-    // is genesis (0). To get a non-trivial lock we drive a 2-block chain via
-    // SyncApply: committing QC(b2) calls update_on_qc(b2) -> preferred = 1.
+    // process_qc. To get a non-trivial lock we drive a 2-block chain via
+    // SyncApply: processing QC(b2) raises the lock to its certified round 2.
     let me_idx = 0usize;
     let mut core = core_restored(&vset, me_idx, None);
 
@@ -2430,19 +2482,19 @@ fn no_lock_break_after_restore() {
         },
         0,
     );
-    // The lock raise (preferred_round 0 -> 1) is a safety change, so the
-    // batch is prepended with a Persist carrying preferred_round = P = 1.
+    // The lock raise (preferred_round 0 -> 2) is a safety change, so the
+    // batch is prepended with a Persist carrying preferred_round = P = 2.
     let snap = persist_snapshot(&out).expect("lock raise must persist a snapshot");
     let p = snap.preferred_round;
-    assert_eq!(p, Round(1), "preferred_round should have risen to 1");
+    assert_eq!(p, Round(2), "preferred_round should have risen to 2");
 
     // Restore a core from `Some((_, P))`: last_voted fresh (0), preferred = P.
-    // Feed a proposal whose parent_qc.round (0) < P (1): rule ② must block it.
+    // Feed a proposal whose parent_qc.round (0) < P (2): rule ② must block it.
     // Author it at the valid consecutive round 1 (> last_voted 0) so rule ①
     // and the round-proof are NOT the blockers.
     let mut restored = core_restored(&vset, me_idx, Some((Round(0), p)));
     let leader1 = vset.leader(Round(1));
-    let b3 = block_round1(leader1, b"l3"); // parent_qc.round = 0 < P = 1
+    let b3 = block_round1(leader1, b"l3"); // parent_qc.round = 0 < P = 2
     let prop3 = Proposal {
         block: b3,
         last_round_tc: None,
@@ -2513,7 +2565,7 @@ fn equivocation_detected_emits_proof() {
     let proof =
         find_equivocation(&out2).expect("second conflicting vote must emit Command::Equivocation");
     assert!(
-        crate::evidence::verify_equivocation_proof(&proof, &vset),
+        crate::evidence::verify_equivocation_proof(&CHAIN, &proof, &vset),
         "emitted proof must verify against the validator set"
     );
 }
@@ -2577,7 +2629,7 @@ fn equivocation_detected_under_adversarial_order() {
 
     // Feed votes for X from the 3 validators that are NOT the equivocator,
     // until the QC forms (quorum = 3, all stakes = 1).
-    let non_equivocators: Vec<&Keypair> = kps
+    let non_equivocators: Vec<&Kp> = kps
         .iter()
         .filter(|k| k.node_id() != equivocator)
         .take(3)
@@ -2630,7 +2682,7 @@ fn equivocation_detected_under_adversarial_order() {
         "late conflicting vote must still trigger Command::Equivocation even after qc_formed",
     );
     assert!(
-        crate::evidence::verify_equivocation_proof(&proof, &vset),
+        crate::evidence::verify_equivocation_proof(&CHAIN, &proof, &vset),
         "late-detected proof must verify"
     );
 }
@@ -2702,7 +2754,7 @@ fn duplicate_same_vote_no_proof() {
 /// Build a valid EquivocationProof for `equivocator_kp` against `vset`,
 /// using synthetic block hashes (not real blocks). This proves the equivocator
 /// double-signed without needing a full block DAG.
-fn make_equivocation_proof(equivocator_kp: &Keypair) -> EquivocationProof {
+fn make_equivocation_proof(equivocator_kp: &Kp) -> EquivocationProof {
     use azbft_types::evidence::EquivocationProof;
     use azbft_types::{blake3_id, Vote};
 
@@ -2722,7 +2774,7 @@ fn make_equivocation_proof(equivocator_kp: &Keypair) -> EquivocationProof {
             round: Round(1),
             voter,
         },
-        sig: equivocator_kp.sign(Domain::Vote, &vote_digest(&id_a, Round(1)).0),
+        sig: equivocator_kp.sign(Domain::Vote, &vd(&id_a, Round(1)).0),
     };
     let vote_b = Signed {
         inner: Vote {
@@ -2731,7 +2783,7 @@ fn make_equivocation_proof(equivocator_kp: &Keypair) -> EquivocationProof {
             round: Round(1),
             voter,
         },
-        sig: equivocator_kp.sign(Domain::Vote, &vote_digest(&id_b, Round(1)).0),
+        sig: equivocator_kp.sign(Domain::Vote, &vd(&id_b, Round(1)).0),
     };
     EquivocationProof::new(vote_a, vote_b)
 }
@@ -2949,7 +3001,7 @@ fn committed_reconfig_records_consumed_evidence() {
 /// real round-1 leader (so the author-signature check always passes). The
 /// discriminator is entirely the reconfig authorization gate.
 fn make_reconfig_proposal(
-    kps: &[Keypair],
+    kps: &[Kp],
     vset: &ValidatorSet,
     rc: Reconfig,
     payload: &[u8],
@@ -2979,9 +3031,9 @@ fn voted(out: &[Command]) -> bool {
 }
 
 /// The current set minus its first member plus a newcomer (seed 5).
-fn execution_next_set(kps: &[Keypair]) -> ValidatorSet {
-    let newcomer = Keypair::from_seed(5);
-    ValidatorSet::new(
+fn execution_next_set(kps: &[Kp]) -> ValidatorSet {
+    let newcomer = Kp::from_seed(5);
+    vset_from(
         kps.iter()
             .skip(1)
             .chain(std::iter::once(&newcomer))
@@ -3000,7 +3052,7 @@ fn execution_reconfig(next_set: ValidatorSet) -> Reconfig {
 }
 
 /// A follower of the round-1 leader, with execution owning the set from `from`.
-fn execution_follower(kps: &[Keypair], vset: &ValidatorSet, from: Option<u64>) -> ConsensusCore {
+fn execution_follower(kps: &[Kp], vset: &ValidatorSet, from: Option<u64>) -> ConsensusCore {
     let leader1 = vset.leader(Round(1));
     let me_idx = kps.iter().position(|k| k.node_id() != leader1).unwrap();
     let mut core = core_as(vset, me_idx);
@@ -3040,17 +3092,17 @@ fn execution_owns_the_set_from_the_handover_height() {
 #[test]
 fn execution_reconfig_carries_nothing_but_the_set() {
     let (kps, vset) = validators();
-    let next = ValidatorSet::new(
+    let next = vset_from(
         kps.iter()
             .take(3)
             .map(|k| (k.node_id(), k.pubkey_bytes(), 1u64))
             .collect(),
     );
-    let operator = Keypair::from_seed(999_999);
+    let operator = Kp::from_seed(999_999);
     let signed = Reconfig {
         operator_sig: Some(operator.sign(
             Domain::Reconfig,
-            &azbft_types::reconfig_signing_bytes(&next, 0),
+            &azbft_types::reconfig_signing_bytes(&CHAIN, &next, 0),
         )),
         ..execution_reconfig(next.clone())
     };
@@ -3072,7 +3124,7 @@ fn execution_reconfig_carries_nothing_but_the_set() {
         }),
         ..execution_reconfig(next.clone())
     };
-    let empty = execution_reconfig(ValidatorSet::new(Vec::new()));
+    let empty = execution_reconfig(vset_from(Vec::new()));
     for (name, rc) in [("operator", signed), ("jail", jailed), ("empty", empty)] {
         let mut owned = execution_follower(&kps, &vset, Some(1));
         let out = owned.handle(
@@ -3136,10 +3188,10 @@ fn a_staged_operator_request_is_dropped_from_the_handover() {
     let (kps, vset) = validators();
     let leader1 = vset.leader(Round(1));
     let me_idx = kps.iter().position(|k| k.node_id() == leader1).unwrap();
-    let operator = Keypair::from_seed(999_999);
+    let operator = Kp::from_seed(999_999);
     let sig = operator.sign(
         Domain::Reconfig,
-        &azbft_types::reconfig_signing_bytes(&vset, 0),
+        &azbft_types::reconfig_signing_bytes(&CHAIN, &vset, 0),
     );
     let carried = |from: u64| {
         let mut core = core_as(&vset, me_idx);
@@ -3166,17 +3218,17 @@ fn a_staged_operator_request_is_dropped_from_the_handover() {
 #[test]
 fn a_transition_locked_before_the_handover_can_still_end() {
     let (kps, vset) = validators();
-    let next = ValidatorSet::new(
+    let next = vset_from(
         kps.iter()
             .take(3)
             .map(|k| (k.node_id(), k.pubkey_bytes(), 1u64))
             .collect(),
     );
-    let operator = Keypair::from_seed(999_999);
+    let operator = Kp::from_seed(999_999);
     let signed = Reconfig {
         operator_sig: Some(operator.sign(
             Domain::Reconfig,
-            &azbft_types::reconfig_signing_bytes(&next, 0),
+            &azbft_types::reconfig_signing_bytes(&CHAIN, &next, 0),
         )),
         ..execution_reconfig(next)
     };
@@ -3248,7 +3300,7 @@ fn unsigned_reconfig_not_voted() {
     let me_idx = kps.iter().position(|k| k.node_id() != leader1).unwrap();
     let mut core = core_as(&vset, me_idx);
 
-    let next_set = ValidatorSet::new(
+    let next_set = vset_from(
         kps.iter()
             .take(3)
             .map(|k| (k.node_id(), k.pubkey_bytes(), 1u64))
@@ -3278,18 +3330,18 @@ fn forged_operator_sig_not_voted() {
     let me_idx = kps.iter().position(|k| k.node_id() != leader1).unwrap();
     let mut core = core_as(&vset, me_idx);
 
-    let next_set = ValidatorSet::new(
+    let next_set = vset_from(
         kps.iter()
             .take(3)
             .map(|k| (k.node_id(), k.pubkey_bytes(), 1u64))
             .collect(),
     );
     // Sign over a DIFFERENT next_set (all 4 validators) — binding mismatch.
-    let op = Keypair::from_seed(999_999);
+    let op = Kp::from_seed(999_999);
     let different_set = vset.clone(); // signing bytes over the wrong set
     let bad_sig = op.sign(
         Domain::Reconfig,
-        &azbft_types::reconfig_signing_bytes(&different_set, 0),
+        &azbft_types::reconfig_signing_bytes(&CHAIN, &different_set, 0),
     );
     let rc = Reconfig {
         next_set,
@@ -3316,16 +3368,16 @@ fn operator_signed_reconfig_voted() {
     let me_idx = kps.iter().position(|k| k.node_id() != leader1).unwrap();
     let mut core = core_as(&vset, me_idx);
 
-    let next_set = ValidatorSet::new(
+    let next_set = vset_from(
         kps.iter()
             .take(3)
             .map(|k| (k.node_id(), k.pubkey_bytes(), 1u64))
             .collect(),
     );
-    let op = Keypair::from_seed(999_999);
+    let op = Kp::from_seed(999_999);
     let sig = op.sign(
         Domain::Reconfig,
-        &azbft_types::reconfig_signing_bytes(&next_set, 0),
+        &azbft_types::reconfig_signing_bytes(&CHAIN, &next_set, 0),
     );
     let rc = Reconfig {
         next_set,
@@ -3349,10 +3401,10 @@ fn operator_signed_reconfig_voted() {
 /// An operator-signed transition to `next_set`, valid for epoch 0 under the
 /// operator key `core_as` installs.
 fn boundary_reconfig(next_set: ValidatorSet) -> Reconfig {
-    let operator = Keypair::from_seed(999_999);
+    let operator = Kp::from_seed(999_999);
     let sig = operator.sign(
         Domain::Reconfig,
-        &azbft_types::reconfig_signing_bytes(&next_set, 0),
+        &azbft_types::reconfig_signing_bytes(&CHAIN, &next_set, 0),
     );
     Reconfig {
         next_set,
@@ -3567,7 +3619,7 @@ fn boundary_commit_batch_drops_a_live_vote() {
     let me_idx = kps.iter().position(|k| k.node_id() == me).unwrap();
     let mut core = core_as(&vset, me_idx);
 
-    let next = ValidatorSet::new(
+    let next = vset_from(
         kps.iter()
             .take(3)
             .map(|k| (k.node_id(), k.pubkey_bytes(), 1u64))
@@ -3678,10 +3730,10 @@ fn late_operator_request_cannot_replace_the_certified_lock() {
 
     // A well-formed, correctly signed request for a DIFFERENT set arrives late.
     let other = vset.without(&kps[1].node_id());
-    let operator = Keypair::from_seed(999_999);
+    let operator = Kp::from_seed(999_999);
     let other_sig = operator.sign(
         Domain::Reconfig,
-        &azbft_types::reconfig_signing_bytes(&other, 0),
+        &azbft_types::reconfig_signing_bytes(&CHAIN, &other, 0),
     );
     let _ = core.handle(Event::RequestReconfig(other.clone(), other_sig), 2);
 
@@ -3745,14 +3797,14 @@ fn synced_deep_ancestor_reconfig_applies_no_effects() {
         let v = &proof.vote_a.inner;
         (v.voter, v.epoch, v.round.0)
     };
-    let operator = Keypair::from_seed(999_999);
+    let operator = Kp::from_seed(999_999);
     let next = vset.without(&equivocator_kp.node_id());
     let removal = Reconfig {
         next_set: next.clone(),
         evidence: vec![proof],
         operator_sig: Some(operator.sign(
             Domain::Reconfig,
-            &azbft_types::reconfig_signing_bytes(&next, 0),
+            &azbft_types::reconfig_signing_bytes(&CHAIN, &next, 0),
         )),
         jail: None,
     };
@@ -3832,20 +3884,15 @@ fn synced_deep_ancestor_reconfig_applies_no_effects() {
 // ---- blockchain#95: votes to author + next leader; skip-absent leaders ----
 
 /// A QC over `(block_id, round)` signed by exactly `signers`.
-fn qc_by(block_id: Hash, round: Round, signers: &[&Keypair]) -> QuorumCert {
+fn qc_by(block_id: Hash, round: Round, signers: &[&Kp]) -> QuorumCert {
     let sigs: Vec<(NodeId, Vec<u8>)> = signers
         .iter()
-        .map(|k| {
-            (
-                k.node_id(),
-                k.sign(Domain::Vote, &vote_digest(&block_id, round).0),
-            )
-        })
+        .map(|k| (k.node_id(), k.sign(Domain::Vote, &vd(&block_id, round).0)))
         .collect();
     QuorumCert {
         block_id,
         round,
-        agg: SecpMultiSig::aggregate(&sigs),
+        agg: agg_of(&default_vset(), &sigs),
     }
 }
 
@@ -3920,8 +3967,8 @@ fn the_author_certifies_its_block_from_the_extra_votes() {
 
 /// Four validators where `absent` signs nothing. Returns `(b1, b2)` with b2's
 /// parent QC (the liveness QC of round 3) signed by the other three.
-fn chain_without(kps: &[Keypair], vset: &ValidatorSet, absent: NodeId) -> (Block, Block) {
-    let present: Vec<&Keypair> = kps.iter().filter(|k| k.node_id() != absent).collect();
+fn chain_without(kps: &[Kp], vset: &ValidatorSet, absent: NodeId) -> (Block, Block) {
+    let present: Vec<&Kp> = kps.iter().filter(|k| k.node_id() != absent).collect();
     let b1 = block_round1(vset.leader(Round(1)), b"b1");
     let b2 = Block {
         height: 2,
@@ -3935,8 +3982,8 @@ fn chain_without(kps: &[Keypair], vset: &ValidatorSet, absent: NodeId) -> (Block
     (b1, b2)
 }
 
-fn round3_block(kps: &[Keypair], b2: &Block, author: NodeId, absent: NodeId) -> Block {
-    let present: Vec<&Keypair> = kps.iter().filter(|k| k.node_id() != absent).collect();
+fn round3_block(kps: &[Kp], b2: &Block, author: NodeId, absent: NodeId) -> Block {
+    let present: Vec<&Kp> = kps.iter().filter(|k| k.node_id() != absent).collect();
     Block {
         height: 3,
         timestamp_ms: 3,
@@ -4062,7 +4109,7 @@ fn ancestry_import_checks_skip_absent_authors() {
     let absent = vset.leader(Round(3));
     let skip = vset.leader(Round(4));
     let (b1, b2) = chain_without(&kps, &vset, absent);
-    let present: Vec<&Keypair> = kps.iter().filter(|k| k.node_id() != absent).collect();
+    let present: Vec<&Kp> = kps.iter().filter(|k| k.node_id() != absent).collect();
     let import = |author: NodeId| {
         let mut core = core_as(&vset, 0);
         core.set_leader_mode(LeaderSchedule::RoundRobinSkipAbsent);
@@ -4079,7 +4126,7 @@ fn ancestry_import_checks_skip_absent_authors() {
 /// leader of round 4). b3's own parent QC then lacks `late`'s vote, which reached the
 /// quorum last. Returns `(b1, b2, b3, late, skip)`, `skip` being round 5's base leader.
 fn chain_with_a_late_author(
-    kps: &[Keypair],
+    kps: &[Kp],
     vset: &ValidatorSet,
 ) -> (Block, Block, Block, NodeId, NodeId) {
     let absent = vset.leader(Round(3));
@@ -4089,8 +4136,8 @@ fn chain_with_a_late_author(
     (b1, b2, b3, late, vset.leader(Round(5)))
 }
 
-fn round4_block(kps: &[Keypair], b3: &Block, author: NodeId) -> Block {
-    let signers: Vec<&Keypair> = kps.iter().collect();
+fn round4_block(kps: &[Kp], b3: &Block, author: NodeId) -> Block {
+    let signers: Vec<&Kp> = kps.iter().collect();
     Block {
         height: 4,
         timestamp_ms: 4,
@@ -4192,7 +4239,7 @@ fn parent_present_routes_the_vote_to_the_parent_author() {
 fn parent_present_ancestry_import_accepts_the_parent_author() {
     let (kps, vset) = validators();
     let (b1, b2, b3, late, skip) = chain_with_a_late_author(&kps, &vset);
-    let signers: Vec<&Keypair> = kps.iter().collect();
+    let signers: Vec<&Kp> = kps.iter().collect();
     let import = |mode: LeaderSchedule, author: NodeId| {
         let mut core = core_as(&vset, 0);
         core.set_leader_mode(mode);
@@ -4221,7 +4268,7 @@ fn parent_present_ancestry_import_accepts_the_parent_author() {
 fn parent_present_ancestry_import_counts_the_anchor_author() {
     let (kps, vset) = validators();
     let (b1, b2, b3, late, skip) = chain_with_a_late_author(&kps, &vset);
-    let signers: Vec<&Keypair> = kps.iter().collect();
+    let signers: Vec<&Kp> = kps.iter().collect();
     let import = |mode: LeaderSchedule, author: NodeId| {
         let mut core = core_as(&vset, 0);
         core.set_leader_mode(mode);
@@ -4243,14 +4290,19 @@ fn parent_present_ancestry_import_counts_the_anchor_author() {
     assert_eq!(import(LeaderSchedule::RoundRobinSkipAbsent, skip), Ok(()));
 }
 
-/// A proposal justified by a timeout certificate must extend a QC at least as
-/// high as every high QC its signers reported. Here a replica that voted the
-/// consecutive chain B1 <- B2 <- B3 (so it has seen QC2, and B2 is committed by
-/// QC3 elsewhere) times out round 4 and is then shown a round-5 proposal
-/// extending QC1 under a certificate labelled with QC1. It must not vote.
-#[test]
-#[ignore = "requires signed high-QC ranks in timeout certificates (next commits)"]
-fn tc_justified_proposal_must_extend_the_certified_high_qc() {
+/// The chain B1 <- B2 <- B3 with QCs over each (QC3 commits B2), and a
+/// replica that voted all three and then timed out round 4.
+struct CommittedPrefix {
+    kps: Vec<Kp>,
+    vset: ValidatorSet,
+    b1: Block,
+    b2: Block,
+    qc1: QuorumCert,
+    qc2: QuorumCert,
+    replica: ConsensusCore,
+}
+
+fn committed_prefix() -> CommittedPrefix {
     let (kps, vset) = validators();
     let mk = |round: u64, height: u64, parent_qc: QuorumCert, tag: &[u8]| Block {
         header_version: BLOCK_HEADER_VERSION_V2,
@@ -4297,38 +4349,138 @@ fn tc_justified_proposal_must_extend_the_certified_high_qc() {
         );
     }
     let _ = replica.handle(Event::LocalTimeout(Round(4)), 100);
+    assert_eq!(replica.high_qc().round, Round(2));
+    CommittedPrefix {
+        kps,
+        vset,
+        b1,
+        b2,
+        qc1,
+        qc2,
+        replica,
+    }
+}
 
-    let tc_sigs: Vec<(NodeId, Vec<u8>)> = kps
-        .iter()
-        .take(3)
-        .map(|k| {
-            (
-                k.node_id(),
-                k.sign(Domain::Timeout, &timeout_digest(0, Round(4)).0),
-            )
-        })
-        .collect();
-    let lower_label = TimeoutCert {
-        round: Round(4),
-        agg: SecpMultiSig::aggregate(&tc_sigs),
-        high_qc: qc1.clone(),
+/// A round-5 proposal at height 2 extending `parent_qc`, under `tc`.
+fn round5_proposal(
+    p: &CommittedPrefix,
+    parent_qc: &QuorumCert,
+    tc: TimeoutCert,
+) -> (Block, Signed<Proposal>) {
+    let parent = if parent_qc.round == Round(1) {
+        &p.b1
+    } else {
+        &p.b2
     };
-    let sibling = mk(5, 2, qc1.clone(), b"sibling-of-b2");
-    let out = replica.handle(
-        Event::Proposal(sign_proposal(
-            kp_of(&kps, sibling.author),
-            &Proposal {
-                block: sibling.clone(),
-                last_round_tc: Some(lower_label),
-            },
-        )),
-        100,
+    let block = Block {
+        header_version: BLOCK_HEADER_VERSION_V2,
+        height: parent.height + 1,
+        timestamp_ms: parent.timestamp_ms + 5,
+        epoch: 0,
+        round: Round(5),
+        parent_qc: parent_qc.clone(),
+        payload_hash: blake3_id(&b"round-5".to_vec()),
+        author: p.vset.leader(Round(5)),
+        reconfig: None,
+    };
+    let signed = sign_proposal(
+        kp_of(&p.kps, block.author),
+        &Proposal {
+            block: block.clone(),
+            last_round_tc: Some(tc),
+        },
     );
-    assert!(
-        !out.iter().any(|c| matches!(
+    (block, signed)
+}
+
+fn voted_for(out: &[Command], block: &Block) -> bool {
+    out.iter().any(|c| {
+        matches!(
             c,
-            Command::Send(_, ConsensusMessage::Vote(v)) if v.inner.block_id == sibling.id()
-        )),
-        "a TC-justified proposal below the certified high QC must not be voted"
+            Command::Send(_, ConsensusMessage::Vote(v)) if v.inner.block_id == block.id()
+        )
+    })
+}
+
+/// A proposal justified by a timeout certificate must extend a QC at least as
+/// high as every high QC its TC's signers reported. Validators that voted B3
+/// report QC2 in their round-4 timeouts, so a certificate built from them can
+/// only justify a proposal extending QC2 (or higher), never one extending QC1
+/// — which would be a sibling of the committed B2.
+#[test]
+fn tc_justified_proposal_must_extend_the_certified_high_qc() {
+    let p = committed_prefix();
+    let honest_tc = tc_from(&p.kps, &p.vset, 0, Round(4), &p.qc2, 3);
+
+    // (1) Relabelling the certificate with the lower QC1 does not verify.
+    let mut lower_label = honest_tc.clone();
+    lower_label.high_qc = p.qc1.clone();
+    let (sibling, proposal) = round5_proposal(&p, &p.qc1, lower_label);
+    let mut replica = committed_prefix().replica;
+    let out = replica.handle(Event::Proposal(proposal), 100);
+    assert!(!voted_for(&out, &sibling), "relabelled certificate");
+
+    // (2) Regrouping the signatures under the lower rank does not verify.
+    let mut regrouped = honest_tc.clone();
+    regrouped.groups[0].high_qc_round = Round(1);
+    regrouped.high_qc = p.qc1.clone();
+    let (sibling, proposal) = round5_proposal(&p, &p.qc1, regrouped);
+    let mut replica = committed_prefix().replica;
+    let out = replica.handle(Event::Proposal(proposal), 100);
+    assert!(!voted_for(&out, &sibling), "regrouped certificate");
+
+    // (3) The genuine certificate cannot justify extending QC1 either.
+    let (sibling, proposal) = round5_proposal(&p, &p.qc1, honest_tc.clone());
+    let mut replica = committed_prefix().replica;
+    let out = replica.handle(Event::Proposal(proposal), 100);
+    assert!(
+        !voted_for(&out, &sibling),
+        "proposal below the certified high QC"
     );
+
+    // Positive control: the same certificate justifies extending QC2.
+    let (child, proposal) = round5_proposal(&p, &p.qc2, honest_tc);
+    let mut replica = committed_prefix().replica;
+    let out = replica.handle(Event::Proposal(proposal), 100);
+    assert!(
+        voted_for(&out, &child),
+        "extending the certified high QC is voted"
+    );
+}
+
+/// The TC rule holds on its own: a validator whose lock is still QC1 (it never
+/// saw QC2) refuses a proposal extending QC1 when the certificate's signers
+/// reported QC2, and votes it when they reported QC1.
+#[test]
+fn tc_rule_rejects_extending_below_the_reported_high_qc_without_a_lock() {
+    let p = committed_prefix();
+    let lagging_idx = (0..4)
+        .find(|i| p.kps[*i].node_id() != p.vset.leader(Round(5)))
+        .unwrap();
+    let make_lagging = || {
+        let mut lagging = core_as(&p.vset, lagging_idx);
+        let _ = lagging.handle(
+            Event::Proposal(sign_proposal(
+                kp_of(&p.kps, p.b1.author),
+                &Proposal {
+                    block: p.b1.clone(),
+                    last_round_tc: None,
+                },
+            )),
+            100,
+        );
+        lagging.tree_insert_for_test(p.b2.clone());
+        assert_eq!(lagging.safety.preferred_round, Round(0));
+        lagging
+    };
+
+    let reported_qc2 = tc_from(&p.kps, &p.vset, 0, Round(4), &p.qc2, 3);
+    let (sibling, proposal) = round5_proposal(&p, &p.qc1, reported_qc2);
+    let out = make_lagging().handle(Event::Proposal(proposal), 100);
+    assert!(!voted_for(&out, &sibling));
+
+    let reported_qc1 = tc_from(&p.kps, &p.vset, 0, Round(4), &p.qc1, 3);
+    let (sibling, proposal) = round5_proposal(&p, &p.qc1, reported_qc1);
+    let out = make_lagging().handle(Event::Proposal(proposal), 100);
+    assert!(voted_for(&out, &sibling), "positive control");
 }

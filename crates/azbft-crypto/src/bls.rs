@@ -1,12 +1,11 @@
-//! BLS12-381 aggregate signatures for AZBFT quorum certificates.
+//! BLS12-381 signatures for AZBFT votes, timeouts and certificates.
 //!
-//! BLS aggregate signatures are wired into QC formation through
-//! `BlsMultiSig`. The secp256k1 path remains available, and certificate
-//! verification dispatches on the encoded signature variant.
+//! BLS aggregate signatures are wired into QC and TC formation through
+//! [`crate::aggregator`]; every consensus certificate is a BLS aggregate.
 //!
 //! The module uses the min-pk scheme: public keys are 48-byte compressed G1
-//! points and signatures are 96-byte compressed G2 points. A QC carries one
-//! aggregate signature plus a sorted signer set.
+//! points and signatures are 96-byte compressed G2 points. A certificate
+//! carries one aggregate signature plus a signer bitmap over the validator set.
 //!
 //! Message domains are separated at the hash layer by
 //! [`crate::domain::digest`]. The fixed BLS ciphersuite identifiers below are

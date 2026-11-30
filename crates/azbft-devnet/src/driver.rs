@@ -29,8 +29,12 @@ impl Signer for DeterministicSigner {
         self.secp.node_id()
     }
 
-    fn sign_bls_vote(&self, message: &[u8]) -> Vec<u8> {
-        self.bls.sign(Domain::Vote, message).to_bytes().to_vec()
+    fn sign_bls(&self, domain: Domain, message: &[u8]) -> Vec<u8> {
+        self.bls.sign(domain, message).to_bytes().to_vec()
+    }
+
+    fn bls_public_key(&self) -> Vec<u8> {
+        self.bls.public().to_bytes().to_vec()
     }
 }
 

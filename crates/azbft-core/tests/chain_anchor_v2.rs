@@ -3,35 +3,38 @@ use azbft_core::{
     event::Event,
     state::{ConsensusCore, Signer},
 };
-use azbft_crypto::{domain::Domain, keypair::Keypair};
+use azbft_crypto::{domain::Domain, test_keys::TestValidator};
 use azbft_types::{
-    Block, ChainAnchorV2, ConsensusMessage, Hash, Member, NodeId, QuorumCert, Round, ValidatorSet,
+    Block, ChainAnchorV2, ConsensusMessage, Hash, NodeId, QuorumCert, Round, ValidatorSet,
     BLOCK_HEADER_VERSION_V2,
 };
 
 #[derive(Clone)]
-struct TestSigner(Keypair);
+struct TestSigner(TestValidator);
 
 impl Signer for TestSigner {
     fn sign(&self, domain: Domain, message: &[u8]) -> Vec<u8> {
-        self.0.sign(domain, message)
+        self.0.secp.sign(domain, message)
     }
 
     fn node_id(&self) -> NodeId {
         self.0.node_id()
     }
+
+    fn sign_bls(&self, domain: Domain, message: &[u8]) -> Vec<u8> {
+        self.0.sign_bls(domain, message)
+    }
+
+    fn bls_public_key(&self) -> Vec<u8> {
+        self.0.bls.public().to_bytes().to_vec()
+    }
 }
 
-fn setup(epoch: u64, anchor: ChainAnchorV2) -> (Keypair, ConsensusCore) {
-    let keypair = Keypair::from_seed(912_044);
-    let vset = ValidatorSet::new_members(vec![Member::new(
-        keypair.node_id(),
-        keypair.pubkey_bytes(),
-        vec![],
-        vec![],
-        1,
-    )]);
+fn setup(epoch: u64, anchor: ChainAnchorV2) -> (TestValidator, ConsensusCore) {
+    let keypair = TestValidator::from_seed(912_044);
+    let vset = ValidatorSet::new_members(vec![keypair.member(1)]);
     let core = ConsensusCore::with_signer(
+        Hash([0xa5; 32]),
         epoch,
         vset,
         70,

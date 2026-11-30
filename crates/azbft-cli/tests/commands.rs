@@ -1,4 +1,3 @@
-use azbft_types::AggSig;
 use azbft_verifier::{decode_transcript, encode_transcript};
 use std::fs;
 use std::path::Path;
@@ -82,10 +81,7 @@ fn invalid_inputs_fail_closed() {
         .certificate
         .commit_qc
         .agg;
-    match proof {
-        AggSig::Bls(aggregate) => aggregate.agg_sig[0] ^= 1,
-        AggSig::Secp(signatures) => signatures[0].1[0] ^= 1,
-    }
+    proof.agg_sig[0] ^= 1;
     fs::write(
         &transcript_path,
         encode_transcript(&transcript).expect("encode transcript"),
