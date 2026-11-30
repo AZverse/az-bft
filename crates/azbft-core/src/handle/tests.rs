@@ -4242,3 +4242,93 @@ fn parent_present_ancestry_import_counts_the_anchor_author() {
     );
     assert_eq!(import(LeaderSchedule::RoundRobinSkipAbsent, skip), Ok(()));
 }
+
+/// A proposal justified by a timeout certificate must extend a QC at least as
+/// high as every high QC its signers reported. Here a replica that voted the
+/// consecutive chain B1 <- B2 <- B3 (so it has seen QC2, and B2 is committed by
+/// QC3 elsewhere) times out round 4 and is then shown a round-5 proposal
+/// extending QC1 under a certificate labelled with QC1. It must not vote.
+#[test]
+#[ignore = "requires signed high-QC ranks in timeout certificates (next commits)"]
+fn tc_justified_proposal_must_extend_the_certified_high_qc() {
+    let (kps, vset) = validators();
+    let mk = |round: u64, height: u64, parent_qc: QuorumCert, tag: &[u8]| Block {
+        header_version: BLOCK_HEADER_VERSION_V2,
+        height,
+        timestamp_ms: height * 10,
+        epoch: 0,
+        round: Round(round),
+        parent_qc,
+        payload_hash: blake3_id(&tag.to_vec()),
+        author: vset.leader(Round(round)),
+        reconfig: None,
+    };
+    let b1 = mk(1, 1, QuorumCert::genesis(), b"b1");
+    let qc1 = qc_over(b1.id(), Round(1), &kps);
+    let b2 = mk(2, 2, qc1.clone(), b"b2");
+    let qc2 = qc_over(b2.id(), Round(2), &kps);
+    let b3 = mk(3, 3, qc2.clone(), b"b3");
+    let qc3 = qc_over(b3.id(), Round(3), &kps);
+
+    let mut collector = core_as(&vset, 0);
+    for b in [&b1, &b2, &b3] {
+        collector.tree.insert((*b).clone());
+    }
+    let mut out = Vec::new();
+    assert!(collector.process_qc(&qc3, &mut out));
+    assert!(out
+        .iter()
+        .any(|c| matches!(c, Command::Commit(cb) if cb.block.id() == b2.id())));
+
+    let me = (0..4)
+        .find(|i| kps[*i].node_id() != vset.leader(Round(5)))
+        .unwrap();
+    let mut replica = core_as(&vset, me);
+    for b in [&b1, &b2, &b3] {
+        let _ = replica.handle(
+            Event::Proposal(sign_proposal(
+                kp_of(&kps, b.author),
+                &Proposal {
+                    block: (*b).clone(),
+                    last_round_tc: None,
+                },
+            )),
+            100,
+        );
+    }
+    let _ = replica.handle(Event::LocalTimeout(Round(4)), 100);
+
+    let tc_sigs: Vec<(NodeId, Vec<u8>)> = kps
+        .iter()
+        .take(3)
+        .map(|k| {
+            (
+                k.node_id(),
+                k.sign(Domain::Timeout, &timeout_digest(0, Round(4)).0),
+            )
+        })
+        .collect();
+    let lower_label = TimeoutCert {
+        round: Round(4),
+        agg: SecpMultiSig::aggregate(&tc_sigs),
+        high_qc: qc1.clone(),
+    };
+    let sibling = mk(5, 2, qc1.clone(), b"sibling-of-b2");
+    let out = replica.handle(
+        Event::Proposal(sign_proposal(
+            kp_of(&kps, sibling.author),
+            &Proposal {
+                block: sibling.clone(),
+                last_round_tc: Some(lower_label),
+            },
+        )),
+        100,
+    );
+    assert!(
+        !out.iter().any(|c| matches!(
+            c,
+            Command::Send(_, ConsensusMessage::Vote(v)) if v.inner.block_id == sibling.id()
+        )),
+        "a TC-justified proposal below the certified high QC must not be voted"
+    );
+}
