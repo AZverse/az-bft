@@ -334,6 +334,15 @@ impl ConsensusCore {
         if cert.commit_qc.round >= self.high_qc.round {
             self.high_qc = cert.commit_qc.clone();
         }
+        // The verified commit QC also carries the lock when it is at or above
+        // the restored lock round, as any verified QC does in `process_qc`.
+        if cert.commit_qc.round > self.lock_qc.round
+            && cert.commit_qc.round >= self.safety.preferred_round
+        {
+            self.safety.observe_qc_round(cert.commit_qc.round);
+            self.lock_qc = cert.commit_qc.clone();
+            self.lock_block = Some(cert.child.clone());
+        }
         if self.round.0 < next_round {
             self.round = Round(next_round);
         }
@@ -353,6 +362,15 @@ impl ConsensusCore {
     /// Why this core does not sign, if it does not.
     pub fn signing_blocked(&self) -> Option<SigningBlocked> {
         self.signing_blocked
+    }
+
+    /// Whether the core holds a lock round (restored with its watermarks)
+    /// without the certificate of that round. Until
+    /// [`restore_lock`](Self::restore_lock) succeeds, or a verified QC at or
+    /// above the lock round arrives, the core emits no vote, timeout or
+    /// proposal and no `Command::Persist`.
+    pub fn lock_certificate_missing(&self) -> bool {
+        self.lock_qc.round < self.safety.preferred_round
     }
 
     /// Take a snapshot of the safety-critical state for durable persistence.
@@ -428,20 +446,29 @@ impl ConsensusCore {
     /// when absent, from the restored tree. It is installed when it is the
     /// block the QC certifies and its parent is in the tree (or it extends the
     /// epoch's genesis QC); otherwise only the certificate is restored and the
-    /// block is recovered from peers. A genesis QC restores nothing.
+    /// block is recovered from peers. A certificate below the lock round, or
+    /// the genesis QC, restores nothing: it is accepted only when the core
+    /// already holds a certificate at its lock round (from the durable tip),
+    /// and refused otherwise.
     pub fn restore_lock(
         &mut self,
         qc: &QuorumCert,
         block: Option<&Block>,
     ) -> Result<(), &'static str> {
-        if qc.round.0 == 0 {
-            return Ok(());
-        }
         if qc.round > self.safety.preferred_round {
             return Err("lock certificate is above the restored lock");
         }
-        if qc.round < self.safety.preferred_round {
-            return Err("lock certificate is below the restored lock");
+        if qc.round < self.safety.preferred_round || qc.round.0 == 0 {
+            // Nothing to restore: fine only when the core already holds a
+            // certificate at its lock round (a durable tip at or above it).
+            if !self.lock_certificate_missing() {
+                return Ok(());
+            }
+            return Err(if qc.round.0 == 0 {
+                "lock certificate is missing for a non-zero lock"
+            } else {
+                "lock certificate is below the restored lock"
+            });
         }
         if !self.qc_verified(qc) {
             return Err("lock certificate does not verify");

@@ -102,8 +102,12 @@ impl ConsensusCore {
 
     /// A core that may not sign (see `SigningBlocked`) still follows the
     /// chain, but none of its votes, timeouts or proposals leave it.
+    ///
+    /// The same holds while the lock certificate is missing: a vote or timeout
+    /// then could report a high QC below the lock, and its snapshot would
+    /// persist a lock certificate below the lock round.
     fn withhold_signed_output(&self, cmds: &mut Vec<Command>) {
-        if self.signing_blocked.is_some() {
+        if self.signing_blocked.is_some() || self.lock_certificate_missing() {
             cmds.retain(|command| {
                 !matches!(
                     command,
@@ -155,7 +159,9 @@ impl ConsensusCore {
         // within each class (notably ancestors-first Commit order).
         self.withhold_signed_output(&mut cmds);
         cmds.sort_by_key(command_execution_class);
-        if self.safety_snapshot() != before {
+        // A snapshot whose lock certificate is below its lock round is never
+        // persisted: it would make the next restart lose the certificate.
+        if self.safety_snapshot() != before && !self.lock_certificate_missing() {
             cmds.insert(0, Command::Persist(self.safety_snapshot()));
         }
         cmds
@@ -316,7 +322,9 @@ impl ConsensusCore {
         // The lock is the highest certified round seen, persisted with the vote
         // watermark together with the QC (and block) that set it. See
         // `SafetyRules::observe_qc_round` and `SafetySnapshot`.
-        if qc.round > self.safety.preferred_round {
+        // `>=` also covers a QC at the restored lock round arriving before the
+        // host restored the lock certificate (see `lock_certificate_missing`).
+        if qc.round > self.lock_qc.round && qc.round >= self.safety.preferred_round {
             self.lock_qc = qc.clone();
             self.lock_block = self.tree.get(&qc.block_id).cloned();
         } else if self.lock_block.is_none() && self.lock_qc == *qc {

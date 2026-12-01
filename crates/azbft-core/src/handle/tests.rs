@@ -4949,18 +4949,16 @@ fn a_whole_cluster_restart_resumes_from_the_persisted_lock_certificate() {
     );
 }
 
-/// With the watermarks alone, every timeout reports QC2, and the timeout
-/// certificate justifies a proposal extending QC2 despite the round-4 lock:
-/// the cluster progresses, but on a sibling of B4. Only the persisted lock
-/// certificate carries B4 forward, which is what keeps a block that had been
-/// committed through its child on every later chain.
+/// With the watermarks alone, a validator would report QC2 in its timeouts,
+/// below its round-4 lock, and a timeout certificate of such reports would
+/// justify a sibling of B4. A core restored with a lock round but without its
+/// certificate therefore signs nothing and persists nothing.
 #[test]
-fn without_the_persisted_lock_certificate_a_restart_abandons_the_locked_block() {
-    let (cores, b4) = whole_cluster_restart(false);
-    let extended =
-        first_certified_above(&cores, Round(4)).expect("a block above round 4 is certified");
-    assert_ne!(extended.parent_qc.block_id, b4);
-    assert_eq!(extended.parent_qc.round, Round(2));
+fn without_the_persisted_lock_certificate_a_restarted_validator_signs_nothing() {
+    let (cores, _) = whole_cluster_restart(false);
+    assert!(cores.iter().all(|c| c.lock_certificate_missing()));
+    assert!(first_certified_above(&cores, Round(4)).is_none());
+    assert!(cores.iter().all(|c| c.high_qc().round == Round(2)));
 }
 
 /// The durable tip is B1, committed by QC2 over B2. B4 extends QC2 through
@@ -5105,6 +5103,103 @@ fn a_restored_uncommitted_block_needs_a_known_parent_a_valid_header_and_a_verifi
         Round(0),
         "watermarks are left to restore_lock"
     );
+}
+
+/// A snapshot with a non-zero lock round but the genesis certificate is
+/// refused, and the core then neither signs nor persists until a verified QC
+/// at or above its lock round arrives.
+#[test]
+fn a_missing_lock_certificate_blocks_signing_and_persisting() {
+    let (kps, vset) = validators();
+    let b1 = block_round1(vset.leader(Round(1)), b"payload-1");
+    let mut core = core_restored(&vset, 0, Some((Round(3), Round(2))));
+    assert_eq!(
+        core.restore_lock(&QuorumCert::genesis(), None),
+        Err("lock certificate is missing for a non-zero lock")
+    );
+    assert!(core.lock_certificate_missing());
+    let started = core.start();
+    assert!(!started.iter().any(|c| matches!(
+        c,
+        Command::Send(..) | Command::Broadcast(_) | Command::CreatePayload { .. }
+    )));
+    // A local timeout moves the vote watermark, but neither a timeout nor a
+    // snapshot with the genesis lock certificate leaves the core.
+    let round = core.round();
+    let out = core.handle(Event::LocalTimeout(round), 0);
+    assert!(!out.iter().any(|c| matches!(c, Command::Persist(_))));
+    assert!(!out
+        .iter()
+        .any(|c| matches!(c, Command::Broadcast(_) | Command::Send(..))));
+
+    // A verified QC at the lock round restores the certificate; the next
+    // snapshot carries it.
+    core.tree_insert_for_test(b1.clone());
+    let b2 = Block {
+        header_version: BLOCK_HEADER_VERSION_V2,
+        height: 2,
+        timestamp_ms: 2,
+        epoch: 0,
+        round: Round(2),
+        parent_qc: qc_over(b1.id(), Round(1), &kps),
+        payload_hash: blake3_id(&b"payload-2".to_vec()),
+        author: vset.leader(Round(2)),
+        reconfig: None,
+    };
+    core.tree_insert_for_test(b2.clone());
+    let qc2 = qc_over(b2.id(), Round(2), &kps);
+    let out = core.handle(
+        Event::SyncApply {
+            blocks: vec![],
+            commit_qc: qc2.clone(),
+        },
+        0,
+    );
+    assert!(!core.lock_certificate_missing());
+    assert_eq!(persist_snapshot(&out).map(|s| s.lock_qc), Some(qc2));
+}
+
+/// A durable tip whose commit QC is at or above the restored lock round
+/// carries the lock certificate, so the snapshot's own may be absent.
+#[test]
+fn a_durable_tip_at_the_lock_round_supplies_the_lock_certificate() {
+    let (kps, vset) = validators();
+    let b4 = Block {
+        header_version: BLOCK_HEADER_VERSION_V2,
+        height: 4,
+        timestamp_ms: 4,
+        epoch: 0,
+        round: Round(4),
+        parent_qc: QuorumCert::genesis(),
+        payload_hash: blake3_id(&b"tip-b4".to_vec()),
+        author: vset.leader(Round(4)),
+        reconfig: None,
+    };
+    let b5 = Block {
+        header_version: BLOCK_HEADER_VERSION_V2,
+        height: 5,
+        timestamp_ms: 5,
+        epoch: 0,
+        round: Round(5),
+        parent_qc: qc_over(b4.id(), Round(4), &kps),
+        payload_hash: blake3_id(&b"tip-b5".to_vec()),
+        author: vset.leader(Round(5)),
+        reconfig: None,
+    };
+    let commit_qc = qc_over(b5.id(), Round(5), &kps);
+    let mut core = core_restored(&vset, 0, Some((Round(5), Round(4))))
+        .with_chain_anchor(ChainAnchorV2::from_block(&b4));
+    core.restore_committed_tip(&CommitCert {
+        block: b4,
+        child: b5.clone(),
+        commit_qc: commit_qc.clone(),
+    })
+    .expect("durable tip");
+    assert!(!core.lock_certificate_missing());
+    assert_eq!(core.safety.preferred_round, Round(5));
+    assert_eq!(core.lock_qc, commit_qc);
+    assert_eq!(core.lock_block, Some(b5));
+    assert_eq!(core.restore_lock(&QuorumCert::genesis(), None), Ok(()));
 }
 
 #[test]
