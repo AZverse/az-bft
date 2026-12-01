@@ -512,8 +512,12 @@ impl World {
                 Command::TipEquivocation(_) => self.stats.fill.tip_equivocations += 1,
                 Command::SafetyHalt(_) => self.stats.fill.halts += 1,
                 Command::Fill(request) => {
-                    self.nodes[source].fill = Some((request.target, 0));
-                    self.fill_send(source, request.target, request.count, 0, now);
+                    // A new step for the target already being fetched keeps its
+                    // outstanding request, as a host's fill service does.
+                    if self.nodes[source].fill.map(|(target, _)| target) != Some(request.target) {
+                        self.nodes[source].fill = Some((request.target, 0));
+                        self.fill_send(source, request.target, request.count, 0, now);
+                    }
                 }
                 Command::PeerFault(_) => {
                     self.stats.fill.peer_faults += 1;

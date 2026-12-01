@@ -680,6 +680,15 @@ impl BlockTree {
         blocks.into_iter().map(|(_, b)| b).collect()
     }
 
+    /// The highest height of a certified pending entry.
+    pub fn highest_pending_certified(&self) -> Option<u64> {
+        self.entries
+            .values()
+            .filter(|e| !e.connected && e.certified)
+            .map(|e| e.block.height)
+            .max()
+    }
+
     /// Certified pending entries.
     pub fn pending_certified(&self) -> usize {
         self.pending_certified

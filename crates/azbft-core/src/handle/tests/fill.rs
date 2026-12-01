@@ -128,9 +128,10 @@ fn a_pending_proposal_connects_when_its_parent_is_fetched_and_is_voted_late() {
         fills(&out),
         vec![FillRequest {
             target: chain[2].id(),
-            height_hint: Some(3),
+            height_hint: None,
             count: 3,
-        }]
+        }],
+        "an uncertified proposal's height names no height to peers"
     );
     assert!(!core.contains_block(&b4));
 
@@ -272,7 +273,7 @@ fn the_fill_request_counts_down_to_the_root_and_pages_by_64() {
         fills(&out),
         vec![FillRequest {
             target: chain[5].id(),
-            height_hint: Some(6),
+            height_hint: None,
             count: 3,
         }]
     );
@@ -289,7 +290,7 @@ fn the_fill_request_counts_down_to_the_root_and_pages_by_64() {
         fills(&out),
         vec![FillRequest {
             target: chain[68].id(),
-            height_hint: Some(69),
+            height_hint: None,
             count: 64,
         }]
     );
@@ -320,31 +321,42 @@ fn a_gap_above_the_live_fill_limit_asks_for_committed_sync() {
         let out = deliver(&mut core, &kps, &chain[n - 1..n]);
         (core, out)
     };
-    let (_, out) = at(8);
-    assert_eq!(fills(&out).len(), 1, "height 8 is within the limit");
+    let certify = |core: &mut ConsensusCore, n: usize| {
+        let mut out = Vec::new();
+        core.process_qc(&qc_of(&kps, &chain[n - 1]), &mut out);
+    };
+    let (mut core, _) = at(8);
+    certify(&mut core, 8);
+    assert!(
+        matches!(core.fill_request(), Some(FillOutcome::Fetch(_))),
+        "height 8 is within the limit"
+    );
+    // A live proposal's own height is not evidence: it is fetched first.
     let (mut core, out) = at(9);
-    assert!(fills(&out).is_empty());
-    assert!(out.contains(&Command::FillTooFar {
-        target: chain[7].id(),
-        height: 8,
-        certified: false,
-    }));
+    assert!(!out.iter().any(|c| matches!(c, Command::FillTooFar { .. })));
+    assert_eq!(
+        fills(&out),
+        vec![FillRequest {
+            target: chain[7].id(),
+            height_hint: None,
+            count: 8,
+        }]
+    );
     // Once the block is certified, so is the height.
-    let mut out = Vec::new();
-    core.process_qc(&qc_of(&kps, &chain[8]), &mut out);
+    certify(&mut core, 9);
     assert_eq!(
         core.fill_request(),
         Some(FillOutcome::TooFar {
             target: chain[7].id(),
-            height: 8,
+            height: 9,
             certified: true,
         })
     );
-    // Emitted again when it changes, and only then.
+    // Emitted when it changes, and only then.
     let out = core.handle(Event::LocalTimeout(Round(1)), 100);
     assert!(out.contains(&Command::FillTooFar {
         target: chain[7].id(),
-        height: 8,
+        height: 9,
         certified: true,
     }));
     let out = core.handle(Event::LocalTimeout(Round(1)), 100);
@@ -439,7 +451,7 @@ fn the_fill_starts_from_the_timeout_certificates_tip() {
         fills(&emitted),
         vec![FillRequest {
             target: chain[2].id(),
-            height_hint: Some(3),
+            height_hint: None,
             count: 3,
         }]
     );
@@ -480,6 +492,9 @@ fn malformed_pages_are_reported_and_only_a_linked_prefix_is_kept() {
     let out = fetched(&mut core, page(&chain, 5, 2));
     assert!(faults(&out).is_empty());
     assert!(core.contains_block(&chain[7].id()));
+    // A late answer for blocks committed since is stale, not a fault.
+    assert!(core.root_height() >= 3);
+    assert!(faults(&fetched(&mut core, page(&chain, 1, 0))).is_empty());
 }
 
 /// A block a quorum certified that fails validation against its parent stops
@@ -767,4 +782,28 @@ fn a_pending_reconfiguration_locks_the_transition_only_once_connected() {
     assert!(core.safety_halt().is_none(), "{out:?}");
     assert!(core.contains_block(&b4.id()));
     assert_eq!(core.locked_reconfig(), b3.reconfig.as_ref());
+}
+
+/// A leader can sign a proposal whose parent QC verifies but whose own height
+/// is inflated (the QC signs only the parent's id and round). That height
+/// never hands over to committed synchronization and is never sent to peers.
+#[test]
+fn an_inflated_live_height_neither_hands_over_nor_names_a_height() {
+    let (kps, vset) = validators();
+    let chain = certified_chain(&kps, &vset, 4);
+    let mut inflated = chain[3].clone();
+    inflated.height = 1_000_000;
+    let mut core = replica(&kps, &vset, &[inflated.author]);
+    core.set_live_fill_limit(8);
+    deliver(&mut core, &kps, &chain[..2]);
+    let out = deliver(&mut core, &kps, std::slice::from_ref(&inflated));
+    assert!(!out.iter().any(|c| matches!(c, Command::FillTooFar { .. })));
+    assert_eq!(
+        fills(&out),
+        vec![FillRequest {
+            target: chain[2].id(),
+            height_hint: None,
+            count: 64,
+        }]
+    );
 }

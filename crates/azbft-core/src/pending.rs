@@ -211,38 +211,53 @@ impl ConsensusCore {
         let (target, child) = missing?;
         let root_height = self.root_height();
         let full = self.tree.pending_certified() >= self.tree.limits().max_fill_blocks;
-        match child {
-            Some((child, child_height)) => {
-                let gap = child_height.checked_sub(root_height.saturating_add(1))?;
-                if gap == 0 {
-                    // The child sits right above the root yet names another
-                    // parent: it does not extend the root.
-                    return None;
-                }
-                if child_height - root_height > self.live_fill_limit || full {
-                    return Some(FillOutcome::TooFar {
-                        target,
-                        height: child_height - 1,
-                        certified: self.tree.is_certified(&child),
-                    });
-                }
-                Some(FillOutcome::Fetch(FillRequest {
-                    target,
-                    height_hint: Some(child_height - 1),
-                    count: gap.min(u64::from(MAX_FILL_PAGE)) as u16,
-                }))
+        // Only a certified child's height is evidence: an uncertified live
+        // proposal's height is its leader's claim, which its parent QC does not
+        // sign. Such a height may only shorten the page; it never names a
+        // height to peers and never hands over to committed synchronization.
+        let (certified_height, claimed_height) = match child {
+            Some((child, height)) if self.tree.is_certified(&child) => (Some(height), Some(height)),
+            Some((_, height)) => (None, Some(height)),
+            None => (None, None),
+        };
+        let gap = |height: u64| height.checked_sub(root_height.saturating_add(1));
+        if let Some(child_height) = certified_height {
+            if gap(child_height) == Some(0) || gap(child_height).is_none() {
+                // The child sits right above the root yet names another parent:
+                // it does not extend the root.
+                return None;
             }
-            None if full => Some(FillOutcome::TooFar {
+            // The gap is measured to the highest certified block held, which
+            // the fill does not shrink as it walks down.
+            let top = self
+                .tree
+                .highest_pending_certified()
+                .map_or(child_height, |top| top.max(child_height));
+            if top - root_height > self.live_fill_limit || full {
+                return Some(FillOutcome::TooFar {
+                    target,
+                    height: top,
+                    certified: true,
+                });
+            }
+        } else if full {
+            return Some(FillOutcome::TooFar {
                 target,
                 height: 0,
                 certified: false,
-            }),
-            None => Some(FillOutcome::Fetch(FillRequest {
-                target,
-                height_hint: None,
-                count: MAX_FILL_PAGE,
-            })),
+            });
         }
+        let count = claimed_height
+            .and_then(gap)
+            .filter(|gap| *gap > 0)
+            .map_or(MAX_FILL_PAGE, |gap| {
+                gap.min(u64::from(MAX_FILL_PAGE)) as u16
+            });
+        Some(FillOutcome::Fetch(FillRequest {
+            target,
+            height_hint: certified_height.map(|height| height - 1),
+            count,
+        }))
     }
 
     /// Emit the fill path's next step when it changed since the last emission.
@@ -294,7 +309,9 @@ impl ConsensusCore {
         }
         let first = first.id();
         if !self.fill_wanted(&first) {
-            if self.tree.get_any(&first).is_none() {
+            // A block that could extend the root but was not asked for is a
+            // fault; a stale answer (held, or committed and pruned since) is not.
+            if self.tree.get_any(&first).is_none() && self.tree.may_extend_root(&blocks[0]) {
                 out.push(Command::PeerFault(FillFault::NotRequested));
             }
             return;

@@ -124,10 +124,11 @@ pub enum Command {
     /// while it still names the target, and delivers what it obtains with
     /// `Event::AncestorsFetched`.
     Fill(FillRequest),
-    /// The missing ancestry is longer than the live fill limit, or the fill
-    /// window is full: obtain the committed history up to `height` through
-    /// committed synchronization instead. `certified` says whether a verified
-    /// certificate backs `height`; an uncertified height is only a hint.
+    /// The missing ancestry is longer than the live fill limit (measured from
+    /// a certified block's height only), or the fill window is full: obtain
+    /// the committed history up to `height` through committed synchronization
+    /// instead. `certified` is false only for a full window whose target's
+    /// height is unknown (`height` is then 0).
     FillTooFar {
         target: Hash,
         height: u64,
