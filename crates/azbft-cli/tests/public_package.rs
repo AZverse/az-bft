@@ -79,7 +79,8 @@ fn consensus_scheme_documentation_matches_the_implemented_boundary() {
 
     assert!(state.contains("QC forming scheme"));
     assert!(state.contains("Compatibility constructors form secp256k1 QCs"));
-    assert!(state.contains("Timeout votes and TCs always use secp256k1"));
+    assert!(state.contains("Legacy timeouts use secp256k1 independently of this setting"));
+    assert!(state.contains("Genesis Latest context explicitly enables per-reporter BLS statements"));
     assert!(bls.contains("BLS aggregate signatures are wired into QC formation"));
     assert!(!bls.contains("not wired into QC / cert formation"));
     assert!(cert.contains("QC forming scheme"));
