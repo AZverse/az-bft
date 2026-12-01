@@ -4516,6 +4516,127 @@ fn a_late_certificate_above_the_timeout_certificate_does_not_block_its_proposal(
     assert!(!voted_for(&out, &sibling));
 }
 
+/// Safety of the timeout-certificate vote clause. B2 is committed: QC3 over
+/// its child B3 formed from the votes of the three honest validators (and was
+/// withheld from them), so each of them holds QC2. They time out, and their
+/// own timeouts form a real certificate. The Byzantine leader of the next
+/// round proposes a sibling of B2 (extending QC1) under that certificate. Every
+/// honest validator refuses it: the certificate reports QC2, which the sibling
+/// does not reach.
+#[test]
+fn honest_timeouts_keep_a_committed_block_on_every_timeout_certified_chain() {
+    let (kps, vset) = validators();
+    let mk = |round: u64, height: u64, parent_qc: QuorumCert, tag: &[u8]| Block {
+        header_version: BLOCK_HEADER_VERSION_V2,
+        height,
+        timestamp_ms: height * 10,
+        epoch: 0,
+        round: Round(round),
+        parent_qc,
+        payload_hash: blake3_id(&tag.to_vec()),
+        author: vset.leader(Round(round)),
+        reconfig: None,
+    };
+    let b1 = mk(1, 1, QuorumCert::genesis(), b"b1");
+    let qc1 = qc_over(b1.id(), Round(1), &kps);
+    let b2 = mk(2, 2, qc1.clone(), b"b2");
+    let qc2 = qc_over(b2.id(), Round(2), &kps);
+    let b3 = mk(3, 3, qc2.clone(), b"b3");
+    let byzantine = vset.leader(Round(4));
+    let honest: Vec<usize> = (0..4).filter(|i| kps[*i].node_id() != byzantine).collect();
+    let mut cores: Vec<ConsensusCore> = honest.iter().map(|i| core_as(&vset, *i)).collect();
+    for core in cores.iter_mut() {
+        for b in [&b1, &b2, &b3] {
+            let out = core.handle(
+                Event::Proposal(sign_proposal(
+                    kp_of(&kps, b.author),
+                    &Proposal {
+                        block: b.clone(),
+                        last_round_tc: None,
+                    },
+                )),
+                100,
+            );
+            assert!(
+                voted_for(&out, b),
+                "every honest validator votes {:?}",
+                b.round
+            );
+        }
+        assert_eq!(core.high_qc().round, Round(2));
+    }
+    // QC3 over B3 (from the three honest votes) commits B2; it is withheld.
+    let round = cores[0].round();
+    assert_eq!(round, Round(3));
+    let timeouts: Vec<Signed<Timeout>> = cores
+        .iter_mut()
+        .flat_map(|core| core.handle(Event::LocalTimeout(round), 100))
+        .filter_map(|command| match command {
+            Command::Broadcast(ConsensusMessage::Timeout(t)) => Some(t),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(timeouts.len(), 3);
+    let mut collector = core_as(&vset, honest[0]);
+    for t in &timeouts {
+        let _ = collector.handle(Event::RemoteTimeout(t.clone()), 100);
+    }
+    let tc = collector
+        .high_tc
+        .clone()
+        .expect("the honest timeouts form a certificate");
+    assert_eq!(tc.round, round);
+
+    let sibling = Block {
+        header_version: BLOCK_HEADER_VERSION_V2,
+        height: 2,
+        timestamp_ms: 25,
+        epoch: 0,
+        round: Round(4),
+        parent_qc: qc1,
+        payload_hash: blake3_id(&b"sibling".to_vec()),
+        author: byzantine,
+        reconfig: None,
+    };
+    let proposal = sign_proposal(
+        kp_of(&kps, byzantine),
+        &Proposal {
+            block: sibling.clone(),
+            last_round_tc: Some(tc),
+        },
+    );
+    for core in cores.iter_mut() {
+        let out = core.handle(Event::Proposal(proposal.clone()), 100);
+        assert!(
+            !voted_for(&out, &sibling),
+            "a sibling of the committed block"
+        );
+    }
+    // Positive control: under the same certificate, extending QC2 is voted.
+    let child = Block {
+        header_version: BLOCK_HEADER_VERSION_V2,
+        height: 3,
+        timestamp_ms: 35,
+        epoch: 0,
+        round: Round(4),
+        parent_qc: qc2,
+        payload_hash: blake3_id(&b"child".to_vec()),
+        author: byzantine,
+        reconfig: None,
+    };
+    let proposal = sign_proposal(
+        kp_of(&kps, byzantine),
+        &Proposal {
+            block: child.clone(),
+            last_round_tc: proposal.inner.last_round_tc.clone(),
+        },
+    );
+    for core in cores.iter_mut() {
+        let out = core.handle(Event::Proposal(proposal.clone()), 100);
+        assert!(voted_for(&out, &child));
+    }
+}
+
 /// Below the lock, only a timeout certificate whose highest reported round
 /// the parent reaches justifies a vote.
 #[test]
@@ -5112,7 +5233,7 @@ fn a_restored_uncommitted_block_needs_a_known_parent_a_valid_header_and_a_verifi
 fn a_missing_lock_certificate_blocks_signing_and_persisting() {
     let (kps, vset) = validators();
     let b1 = block_round1(vset.leader(Round(1)), b"payload-1");
-    let mut core = core_restored(&vset, 0, Some((Round(3), Round(2))));
+    let mut core = core_restored(&vset, 0, Some((Round(0), Round(2))));
     assert_eq!(
         core.restore_lock(&QuorumCert::genesis(), None),
         Err("lock certificate is missing for a non-zero lock")
@@ -5127,6 +5248,7 @@ fn a_missing_lock_certificate_blocks_signing_and_persisting() {
     // snapshot with the genesis lock certificate leaves the core.
     let round = core.round();
     let out = core.handle(Event::LocalTimeout(round), 0);
+    assert_eq!(core.safety.last_voted_round, round, "the watermark moved");
     assert!(!out.iter().any(|c| matches!(c, Command::Persist(_))));
     assert!(!out
         .iter()
