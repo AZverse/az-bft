@@ -5,6 +5,50 @@ Semantic Versioning for source releases, including prerelease identifiers.
 
 ## [Unreleased]
 
+### Tail-fork resistance (wire format; requires a new genesis)
+
+The consensus rule set is now MonadBFT's: tips, re-proposals and
+no-endorsement certificates, with no lock gating votes. The protocol
+specification carries the safety argument and the deviations.
+
+- `Tip { block, author_sig, fresh }`: a block header signed by its author
+  (new `Domain::Tip`, tag 10), with the no-endorsement or no-tip certificate
+  that justified its round when that round does not follow its parent QC.
+- `Proposal` is `{ epoch, round, tip, last_round_tc }`; a proposal re-proposes
+  an earlier tip unchanged when `tip.block.round < round`
+  (`Proposal::fresh`, `Proposal::block`, `Proposal::is_reproposal`).
+- `Timeout` carries `high_extend` (the high QC, or the tip last voted for while
+  above it) and an optional vote for that tip at the timeout's round;
+  `TimeoutInfo.high_tip_round` reports the tip. `TimeoutCert.high_qc` is
+  replaced by `high_extend`, which must have exactly the highest `Rank` the
+  signers reported. New `NoTipCert`, `NoEndorsement`, `NoEndorsementCert`,
+  `RoundRecovery`, `NoEndorsementVote`, `Rank`, `HighExtend`, `FreshCert`,
+  and the `ConsensusMessage::RoundRecovery` / `NoEndorsement` variants
+  (`Domain::NoEndorsement` tag 9, `Domain::RoundRecovery` tag 11).
+- After a timeout certificate whose highest extension is a tip, the leader
+  re-proposes the tip unchanged when it holds its payload, or otherwise asks
+  for no-endorsements and proposes a fresh block with the resulting
+  certificate. Validators no-endorse unless their own rank equals the tip's.
+- Votes are cast in the proposal round; a QC's round may exceed the round of
+  the block it certifies. A QC of round `q` over `B` commits `B`'s parent when
+  `q = B.parent_qc.round + 1`. `verify_two_chain_commit` (and the epoch-change
+  and checkpoint checks, and the transcript verifier) follow certifying rounds;
+  the epoch-ending gate keys on the reconfiguration's certifying round and is
+  evaluated at the proposal round.
+- Re-proposals are held only to the future timestamp bound
+  (`validate_reproposed_block_header_v2`).
+- `SafetyRules` no longer gates votes on `preferred_round` (now a monitor of
+  the two-chain lock, `ConsensusCore::votes_below_lock`); it keeps
+  `last_proposed_round` and the last no-endorsement.
+- `SafetySnapshot` is `{ epoch, last_voted_round, last_proposed_round,
+  no_endorse, high_qc, high_qc_block, high_tip }`. `with_signer_restored`
+  takes the snapshot; `restore_safety_certificates` replaces `restore_lock`;
+  `certificates_missing` replaces `lock_certificate_missing`.
+- New events `RoundRecovery`, `NoEndorsement`, `AncestorsImported` and
+  `PayloadAvailable`.
+- The deterministic devnet gains certificate-withholding and
+  partitioned-proposal faults and `run_devnet_report`.
+
 ### Changed (wire format; requires a new genesis)
 
 - Every certificate is a BLS12-381 aggregate over a signer bitmap of validator

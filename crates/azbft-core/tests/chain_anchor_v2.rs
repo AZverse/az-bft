@@ -72,10 +72,13 @@ fn first_block_of_a_new_epoch_extends_the_carried_anchor() {
     let (_, mut core) = setup(7, anchor);
 
     let proposal = proposal_from(payload_ready(&mut core, vec![1, 2, 3], 1_020_000));
-    assert_eq!(proposal.inner.block.header_version, BLOCK_HEADER_VERSION_V2);
-    assert_eq!(proposal.inner.block.height, 81);
-    assert_eq!(proposal.inner.block.timestamp_ms, 1_020_000);
-    assert_eq!(proposal.inner.block.epoch, 7);
+    assert_eq!(
+        proposal.inner.tip.block.header_version,
+        BLOCK_HEADER_VERSION_V2
+    );
+    assert_eq!(proposal.inner.tip.block.height, 81);
+    assert_eq!(proposal.inner.tip.block.timestamp_ms, 1_020_000);
+    assert_eq!(proposal.inner.tip.block.epoch, 7);
 }
 
 #[test]
@@ -101,7 +104,7 @@ fn live_proposal_future_drift_is_rejected_before_tree_insertion() {
     };
     let (_, mut leader) = setup(2, anchor);
     let proposal = proposal_from(payload_ready(&mut leader, vec![5], 100_000));
-    let block_id = proposal.inner.block.id();
+    let block_id = proposal.inner.tip.block.id();
 
     let (_, mut receiver) = setup(2, anchor);
     let commands = receiver.handle(Event::Proposal(proposal), 94_999);

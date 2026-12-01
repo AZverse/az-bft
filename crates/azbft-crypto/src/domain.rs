@@ -13,6 +13,12 @@ pub enum Domain {
     /// Reserved host liveness domain with stable tag 8.
     #[cfg(feature = "host-extensions")]
     PingPong,
+    /// No-endorsements and their certificates (BLS vote key), tag 9.
+    NoEndorsement,
+    /// A block author's signature over its header as a tip (identity key), tag 10.
+    Tip,
+    /// A leader's round-recovery request (identity key), tag 11.
+    RoundRecovery,
 }
 
 impl Domain {
@@ -29,6 +35,9 @@ impl Domain {
             Domain::NameRecord => 7,
             #[cfg(feature = "host-extensions")]
             Domain::PingPong => 8,
+            Domain::NoEndorsement => 9,
+            Domain::Tip => 10,
+            Domain::RoundRecovery => 11,
         }
     }
 }
@@ -39,6 +48,33 @@ pub fn digest(d: Domain, msg: &[u8]) -> [u8; 32] {
     h.update(&[d.tag()]);
     h.update(msg);
     *h.finalize().as_bytes()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tail_fork_domains_have_their_own_tags() {
+        assert_eq!(Domain::NoEndorsement.tag(), 9);
+        assert_eq!(Domain::Tip.tag(), 10);
+        assert_eq!(Domain::RoundRecovery.tag(), 11);
+        let tags = [
+            Domain::Vote,
+            Domain::Timeout,
+            Domain::Proposal,
+            Domain::Reconfig,
+            Domain::AppHash,
+            Domain::NoEndorsement,
+            Domain::Tip,
+            Domain::RoundRecovery,
+        ]
+        .map(Domain::tag);
+        let mut unique = tags.to_vec();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(unique.len(), tags.len());
+    }
 }
 
 #[cfg(all(test, feature = "host-extensions"))]

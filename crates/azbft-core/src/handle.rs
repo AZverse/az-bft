@@ -1,4 +1,5 @@
-//! The `handle(Event) -> Vec<Command>` core: the Jolteon 2-chain BFT flow.
+//! The `handle(Event) -> Vec<Command>` core: the two-chain BFT flow with
+//! tail-fork resistance (MonadBFT's tips, re-proposals and no-endorsements).
 //!
 //! Every state transition lives here. The dispatcher [`ConsensusCore::handle`]
 //! fans an [`Event`] out to one path method; each path returns the
@@ -7,17 +8,20 @@
 //!
 //! ## Safety precondition (load-bearing)
 //!
-//! The round-watermark lock in `azbft-safety` is only sound if **no unverified
-//! certificate is ever allowed to move `high_qc`, `preferred_round`, or drive a
-//! commit**, and **no unauthored proposal is ever acted on**. So:
+//! The rule set is only sound if **no unverified certificate or tip is ever
+//! allowed to move `high_qc`, `high_tip`, the round, or drive a commit**, and
+//! **no unauthored proposal is ever acted on**. So:
 //!
 //! * proposal author signatures are checked before `on_proposal` does
-//!   anything (`Domain::Proposal` over the chain-bound proposal bytes);
+//!   anything (`Domain::Proposal` over the chain-bound proposal bytes), and a
+//!   proposed tip is verified in full (author signature, parent QC, and the
+//!   certificate justifying its round);
 //! * every QC is signature+quorum verified in `process_qc` before it touches
-//!   `high_qc` / the lock / commits — *except* the exact genesis QC
+//!   `high_qc` / `high_tip` / commits — *except* the exact genesis QC
 //!   (`round == 0`, empty aggregate), trusted by convention;
-//! * a TC is verified in full (grouped aggregate, quorum, and a high QC that
-//!   certifies the highest reported round) before it justifies a proposal;
+//! * a TC is verified in full (grouped aggregate, quorum, and a high extension
+//!   of exactly the highest reported rank, itself verified) before it
+//!   justifies a proposal or moves the round;
 //! * incoming vote / timeout signatures may be collected unverified, but only
 //!   verified ones count toward a threshold or enter a certificate, so any
 //!   QC/TC built from collected material is verified-by-construction.
@@ -25,17 +29,21 @@
 //! [`Event`]: crate::event::Event
 //! [`Command`]: crate::command::Command
 
-use crate::command::{Command, CommittedBlock, ProposalBuildContext};
+use crate::command::{Command, CommittedBlock};
 use crate::event::{Event, LogicalTime};
 use crate::evidence::{
     verify_equivocation_proof, verify_operator_multisig, verify_reconfig_authorized,
 };
-use crate::state::{CollectedSig, CollectedTimeout, ConsensusCore, VERIFIED_QC_CACHE};
+use crate::state::{
+    CollectedSig, CollectedTimeout, ConsensusCore, VERIFIED_QC_CACHE, VERIFIED_TIP_CACHE,
+};
 use azbft_crypto::aggregator::{
-    aggregate, aggregate_timeout_cert, timeout_info_is_well_formed, verify_agg, verify_timeout_cert,
+    aggregate, aggregate_timeout_cert, timeout_info_is_well_formed, verify_agg,
+    verify_timeout_groups, verify_tip_with,
 };
 use azbft_crypto::bls::{bls_verify, verify_batch_same_message, BlsPublicKey, BlsSignature};
 use azbft_crypto::domain::Domain;
+use azbft_safety::SafetyRules;
 use azbft_types::{evidence::EquivocationProof, *};
 
 /// Host-command execution classes, from earliest to latest.
@@ -103,11 +111,11 @@ impl ConsensusCore {
     /// A core that may not sign (see `SigningBlocked`) still follows the
     /// chain, but none of its votes, timeouts or proposals leave it.
     ///
-    /// The same holds while the lock certificate is missing: a vote or timeout
-    /// then could report a high QC below the lock, and its snapshot would
-    /// persist a lock certificate below the lock round.
+    /// The same holds while restored certificates are missing: a timeout then
+    /// could report a lower rank than before the restart, and its snapshot
+    /// would persist it.
     fn withhold_signed_output(&self, cmds: &mut Vec<Command>) {
-        if self.signing_blocked.is_some() || self.lock_certificate_missing() {
+        if self.signing_blocked.is_some() || self.certificates_missing() {
             cmds.retain(|command| {
                 !matches!(
                     command,
@@ -119,14 +127,14 @@ impl ConsensusCore {
 
     /// Dispatch an event, then enforce the persist-before-dependent-message
     /// invariant: if this `handle` call changed the safety snapshot
-    /// `{epoch, last_voted_round, preferred_round}`, **prepend**
+    /// (watermarks, high QC, high tip), **prepend**
     /// [`Command::Persist`] to the returned batch so every outbound message it
     /// produced is sequenced *after* the snapshot is made durable by the driver.
     ///
     /// This wrapper compares the snapshot before/after `handle_inner`
     /// structurally — it does not special-case individual events — so it covers
-    /// *every* path that can move a watermark (voting via `make_vote`, lock
-    /// raise via `update_on_qc`, and `SyncApply`'s `process_qc`). If the snapshot
+    /// *every* path that can move it (votes, timeouts, no-endorsements,
+    /// proposals, and every QC through `process_qc`). If the snapshot
     /// is unchanged, the batch is returned verbatim (no `Persist`), preserving
     /// the pre-persistence command stream exactly.
     pub fn handle(&mut self, ev: Event, now: LogicalTime) -> Vec<Command> {
@@ -159,10 +167,10 @@ impl ConsensusCore {
         // within each class (notably ancestors-first Commit order).
         self.withhold_signed_output(&mut cmds);
         cmds.sort_by_key(command_execution_class);
-        // A snapshot whose lock certificate is below its lock round is never
-        // persisted: it would make the next restart lose the certificate.
-        if self.safety_snapshot() != before && !self.lock_certificate_missing() {
-            cmds.insert(0, Command::Persist(self.safety_snapshot()));
+        // A snapshot whose certificates are below the restored rank is never
+        // persisted: it would make the next restart lose them.
+        if self.safety_snapshot() != before && !self.certificates_missing() {
+            cmds.insert(0, Command::Persist(Box::new(self.safety_snapshot())));
         }
         cmds
     }
@@ -176,6 +184,19 @@ impl ConsensusCore {
             Event::Proposal(sp) => self.on_proposal(sp, now),
             Event::Vote(sv) => self.on_vote(sv),
             Event::RemoteTimeout(st) => self.on_remote_timeout(st),
+            Event::RoundRecovery(srr) => self.on_round_recovery(srr),
+            Event::NoEndorsement(sne) => self.on_no_endorsement(sne),
+            Event::AncestorsImported => {
+                let mut out = Vec::new();
+                self.maybe_repropose(&mut out);
+                out
+            }
+            Event::PayloadAvailable(id) => {
+                self.available.insert(id);
+                let mut out = Vec::new();
+                self.maybe_repropose(&mut out);
+                out
+            }
             Event::LocalTimeout(r) => self.on_local_timeout(r),
             Event::PayloadReady { context, payload } => {
                 self.on_payload_ready(context, payload, now)
@@ -272,25 +293,28 @@ impl ConsensusCore {
                     replay_anchors.insert(block.id(), ChainAnchorV2::from_block(block));
                 }
                 for b in blocks {
+                    self.available.insert(b.id());
                     self.tree.insert(b);
                 }
                 let mut out = Vec::new();
                 let _ = self.process_qc(&commit_qc, &mut out);
+                self.maybe_repropose(&mut out);
                 out
             }
         }
     }
 
-    /// Verify + absorb a QC: adopt it as `high_qc` if it is at least as high,
-    /// run the 2-chain commit rule (rule 2) if the certified block is known,
-    /// then advance to `qc.round + 1`. Commit commands are pushed onto `out`.
+    /// Verify + absorb a QC: adopt it as `high_qc` if it is at least as high
+    /// (dropping a high tip it reaches), run the two-chain commit rule if the
+    /// certified block is known, then advance to `qc.round + 1`. Commit commands
+    /// are pushed onto `out`.
     ///
     /// Genesis (`qc.round == 0`) is trusted: it skips crypto verification and,
     /// because the genesis block is not in the tree, commits nothing — it only
     /// (potentially) triggers a round advance.
     pub(crate) fn process_qc(&mut self, qc: &QuorumCert, out: &mut Vec<Command>) -> bool {
         // (1) verify — only the exact genesis QC is exempt. An unverified QC
-        //     must not influence high_qc / the lock / commits, so we bail
+        //     must not influence high_qc / high_tip / commits, so we bail
         //     entirely on failure. Verification is over the chain-bound
         //     vote_digest (chain, epoch, block_id, round), which binds the QC's
         //     round, so a valid QC cannot be relabelled to a different round.
@@ -319,46 +343,50 @@ impl ConsensusCore {
             }
         }
 
-        // The lock is the highest certified round seen, persisted with the vote
-        // watermark together with the QC (and block) that set it. See
-        // `SafetyRules::observe_qc_round` and `SafetySnapshot`.
-        // `>=` also covers a QC at the restored lock round arriving before the
-        // host restored the lock certificate (see `lock_certificate_missing`).
-        if qc.round > self.lock_qc.round && qc.round >= self.safety.preferred_round {
-            self.lock_qc = qc.clone();
-            self.lock_block = self.tree.get(&qc.block_id).cloned();
-        } else if self.lock_block.is_none() && self.lock_qc == *qc {
-            self.lock_block = self.tree.get(&qc.block_id).cloned();
-        }
-        self.safety.observe_qc_round(qc.round);
-
         // (2) adopt as high_qc if it is at least as high. `>=` (not `>`) so a
         //     QC at the same round as the current high_qc — e.g. re-derived
-        //     from a fresh proposal — is idempotently kept.
+        //     from a fresh proposal — is idempotently kept. The high QC is
+        //     persisted with the block it certifies, when held.
         if qc.round >= self.high_qc.round {
+            if *qc != self.high_qc || self.high_qc_block.is_none() {
+                self.high_qc_block = self.tree.get(&qc.block_id).cloned();
+            }
             self.high_qc = qc.clone();
         }
+        // A tip is reported only while above the high QC.
+        if self
+            .high_tip
+            .as_ref()
+            .is_some_and(|tip| self.high_qc.round >= tip.block.round)
+        {
+            self.high_tip = None;
+        }
 
-        // (3) rule 2 commit — needs the certified block in the tree. Clone the
-        //     block out first so we are not holding an immutable borrow of
-        //     `self.tree` while mutating `self.safety` and re-borrowing the
-        //     tree mutably in `commit`.
+        // (3) commit — needs the certified block in the tree. Clone the block
+        //     out first so we are not holding an immutable borrow of
+        //     `self.tree` while re-borrowing the tree mutably in `commit`.
         if let Some(b) = self.tree.get(&qc.block_id).cloned() {
+            // Monitor only: the two-chain lock this QC implies.
+            self.safety.observe_certified(&b);
             // A proposal alone is not an epoch boundary: it can lose its round
             // before gathering a quorum. Close the epoch only after a verified
             // QC certifies the known reconfiguration block. Until then, retain
             // pending_reconfig so a later leader can retry the same authorized
-            // request.
+            // request. The boundary is keyed on the certifying round: the
+            // adjacent child that ends the epoch is a fresh block of the next
+            // round.
             if let Some(reconfig) = &b.reconfig {
-                self.epoch_ending_round = Some(b.round);
+                if self.epoch_ending_round.is_none_or(|r0| qc.round > r0) {
+                    self.epoch_ending_round = Some(qc.round);
+                }
                 // Keep the certified value staged. If the immediately-adjacent
                 // child times out, an honest later leader re-emits this exact
                 // transition until an adjacent two-chain commits one attempt.
                 self.pending_reconfig = Some(reconfig.clone());
             }
-            // Call `update_on_qc` once because it both raises the lock and
-            // returns the commit target.
-            if let Some(commit_id) = self.safety.update_on_qc(qc.round, &b) {
+            // Two-chain commit on QC rounds: QC(b) at round `b.parent_qc.round
+            // + 1` commits b's parent.
+            if let Some(commit_id) = SafetyRules::commit_target(qc.round, &b) {
                 // `commit` returns ancestors first, with the commit target at
                 // the tail. Each emitted block carries its linked certificate;
                 // indexed iteration provides the following blocks used by that
@@ -449,6 +477,19 @@ impl ConsensusCore {
         true
     }
 
+    /// Absorb a verified timeout certificate: process its high-extension QC,
+    /// adopt it as `high_tc` when it is the freshest, and move to
+    /// `tc.round + 1`.
+    pub(crate) fn process_tc(&mut self, tc: &TimeoutCert, out: &mut Vec<Command>) {
+        let _ = self.process_qc(tc.high_qc(), out);
+        // Monotonic, like high_qc: a late TC for an older round must not
+        // clobber a newer one.
+        if self.high_tc.as_ref().is_none_or(|h| tc.round > h.round) {
+            self.high_tc = Some(tc.clone());
+        }
+        self.advance_round(Round(tc.round.0 + 1), RoundExit::TimedOut, out);
+    }
+
     /// Move to `target` if it is strictly ahead of the current round, entering
     /// the new round. Only a [`RoundExit::Certified`] advance clears the
     /// pacemaker backoff.
@@ -464,66 +505,236 @@ impl ConsensusCore {
         }
     }
 
-    /// On entering a round: if this node is its leader, request a payload to
-    /// propose; always (re)arm the round timer.
+    /// On entering a round: if this node is its leader, propose (request a
+    /// payload, re-propose a tip, or ask for no-endorsements; see
+    /// [`propose_in_round`](Self::propose_in_round)); always (re)arm the round
+    /// timer.
     pub(crate) fn enter_round(&mut self, r: Round, out: &mut Vec<Command>) {
-        if self.leader_after_parent(r, &self.high_qc) == Some(self.me) {
-            out.push(Command::CreatePayload {
-                round: r,
-                parent: self.high_qc.clone(),
-            });
+        self.nec = None;
+        let leader = self.leader_after_parent(r, &self.round_parent(r));
+        if leader == Some(self.me) {
+            self.propose_in_round(r, out);
         }
-        let leader = self.leader_after_parent(r, &self.high_qc);
         out.push(Command::SetTimer(
             r,
             self.pacemaker.timer_duration_led_by(r, leader),
         ));
     }
 
-    /// Proposal path: verify author, store the block, absorb its parent QC
-    /// (which may commit + advance), then run rule 1 — if we may vote, send the
-    /// vote to the *next* round's leader and to the block's author, and arm our timer.
+    /// Proposal path (MonadBFT's proposal validity and vote rule).
+    ///
+    /// Validity, all stateless except the leader and author schedules:
+    ///
+    /// * P1: the outer signature is by the leader of `round` after the
+    ///   proposed block's parent QC (equal, by P3/P4, to the justifying TC's
+    ///   high-extension QC);
+    /// * P2: the tip verifies (author signature, parent QC, the certificate
+    ///   justifying its round) and `round >= tip.block.round`;
+    /// * P3: a fresh block in the round after its parent QC carries no TC;
+    /// * P4: otherwise a valid TC for `round - 1` is required. If its highest
+    ///   extension is a QC, the proposal is a fresh block on exactly that QC.
+    ///   If it is a tip, the proposal re-proposes that tip unchanged, or is a
+    ///   fresh block carrying an NEC on the tip's parent QC.
+    ///
+    /// Vote (after processing the parent QC and the TC): V1 the proposal is for
+    /// the current round and above every round voted or timed out; V2 after a
+    /// no-endorsement in this round, only a proposal following a TC that names
+    /// that tip; V3 the parent is known and the header is valid against it (a
+    /// re-proposal is held to the re-proposal timestamp rule); V4 the author
+    /// schedule and reconfiguration authorization; V5 the epoch-ending gate,
+    /// evaluated on the proposal round.
+    ///
+    /// The vote goes to the proposer of the round and to the leader of the next
+    /// round, and the voted tip becomes this node's high tip.
     pub(crate) fn on_proposal(&mut self, sp: Signed<Proposal>, now: LogicalTime) -> Vec<Command> {
         let mut out = Vec::new();
         let prop = sp.inner;
-        let b = prop.block.clone();
-        // Cross-epoch guard: ignore a proposal authored in a different epoch.
-        if b.epoch != self.epoch {
+        let tip = &prop.tip;
+        let b = &tip.block;
+        // Cross-epoch guard: ignore a proposal of a different epoch.
+        if prop.epoch != self.epoch || b.epoch != self.epoch {
+            return out;
+        }
+        let reproposal = prop.is_reproposal();
+        if prop.round < b.round {
             return out;
         }
 
-        // The proposal must come from this round's leader, and its embedded
-        // block must name that leader as author. Under a skip-absent schedule the
-        // leader depends on the parent block; an unknown parent leaves it unknown
-        // and the proposal is dropped (the host's unknown-parent recovery applies).
-        let Some(leader) = self.proposal_leader(&b) else {
+        // P1. The leader of a round depends, under a skip-absent schedule, on
+        // the block the round's parent QC certifies; an unknown parent leaves it
+        // unknown and the proposal is dropped (the host's unknown-parent
+        // recovery applies).
+        let Some(leader) = self.proposal_signer(&prop) else {
             return out;
         };
         let Some(pk) = self.vset.pubkey_of(&leader).map(|p| p.to_vec()) else {
             return out;
         };
-        // Author-signature check (concern #3): Domain::Proposal over the borsh
-        // bytes of the *whole* proposal (block + last_round_tc), so the TC the
-        // leader attaches is covered too.
+        // Domain::Proposal over the borsh bytes of the *whole* proposal (tip +
+        // last_round_tc), so the TC the leader attaches is covered too.
         let prop_bytes = proposal_signing_bytes(&self.chain, &prop);
         if !azbft_crypto::keypair::verify(Domain::Proposal, &prop_bytes, &sp.sig, &pk) {
             return out;
         }
-        if b.author != leader {
+        // V4 (author schedule). A fresh block is authored by this round's
+        // leader; a re-proposed block by the leader of its own round.
+        let author = if reproposal {
+            self.leader_after_parent(b.round, &b.parent_qc)
+        } else {
+            Some(leader)
+        };
+        if author != Some(b.author) {
             return out;
         }
-        // An authentic proposal from the round's leader: it is not absent.
-        self.pacemaker.on_leader_proposed(&leader);
-        if self.proposal_seen < b.round {
-            self.proposal_seen = b.round;
+
+        // P2. The tip, statelessly. The parent QC is verified here (cached), so
+        // nothing below relies on an unverified round.
+        if !self.tip_verified(tip) {
+            return out;
         }
 
-        // Operator authorization: every reconfig block must be authorized — either by a valid
-        // operator signature (path 1) or by a pure evidence-removal (path 2,
-        // Evidence-based removal). Unsigned / forged-sig reconfigs are rejected here so they can
-        // never gather a quorum. `verify_reconfig_authorized` subsumes
-        // `verify_removal_justified`: path 2 is the old evidence-only gate;
-        // path 1 is the new operator-sig gate.
+        // P3 / P4. Round justification.
+        let consecutive = b.parent_qc.round.0 + 1 == prop.round.0;
+        let tc = if !reproposal && consecutive {
+            if prop.last_round_tc.is_some() {
+                return out;
+            }
+            None
+        } else {
+            let Some(tc) = prop.last_round_tc.as_ref() else {
+                return out;
+            };
+            if tc.epoch != self.epoch || tc.round.0 + 1 != prop.round.0 {
+                return out;
+            }
+            let extends = match &tc.high_extend {
+                // A fresh block on exactly the reported highest QC.
+                HighExtend::Qc(qc) => {
+                    !reproposal
+                        && b.parent_qc.round == qc.round
+                        && b.parent_qc.block_id == qc.block_id
+                }
+                // The reported highest tip, unchanged; or, with an NEC, a fresh
+                // block on that tip's parent QC.
+                HighExtend::Tip(high_tip) => {
+                    if reproposal {
+                        b.id() == high_tip.id()
+                    } else {
+                        matches!(tip.fresh.as_deref(), Some(FreshCert::Nec(_)))
+                            && b.parent_qc.round == high_tip.block.parent_qc.round
+                            && b.parent_qc.block_id == high_tip.block.parent_qc.block_id
+                    }
+                }
+            };
+            if !extends || !self.tc_verified(tc) {
+                return out;
+            }
+            Some(tc.clone())
+        };
+
+        // An authentic proposal from the round's leader: it is not absent.
+        self.pacemaker.on_leader_proposed(&leader);
+        if self.proposal_seen < prop.round {
+            self.proposal_seen = prop.round;
+        }
+
+        // V4 (reconfiguration). Re-run for re-proposals: deterministic.
+        if !self.reconfig_admissible(b) {
+            return out;
+        }
+
+        // V3. The parent is known and the header is valid against it. A fresh
+        // block must be on time for the voter's clock; a re-proposal keeps its
+        // author's timestamp and is held only to the future bound.
+        let Some(parent_anchor) = self.parent_anchor(b) else {
+            return out;
+        };
+        let header = if reproposal {
+            validate_reproposed_block_header_v2(b, parent_anchor, now)
+        } else {
+            validate_block_header_v2(b, parent_anchor, Some(now))
+        };
+        if header.is_err() {
+            return out;
+        }
+
+        // Store, then absorb the parent QC and the TC: they may commit and move
+        // the round to this proposal's round.
+        let b = b.clone();
+        let tip = tip.clone();
+        if self.tree.get(&b.id()).is_none() {
+            self.tree.insert(b.clone());
+        }
+        // The host delivers a proposal only with its payload.
+        self.available.insert(b.id());
+        if !self.process_qc(&b.parent_qc, &mut out) {
+            return out;
+        }
+        if let Some(tc) = &tc {
+            self.process_tc(tc, &mut out);
+        }
+
+        // V5. Epoch-boundary gate: the adjacent child of a certified
+        // reconfiguration remains the preferred commit vehicle. If it times
+        // out, later rounds may progress only by carrying the exact certified
+        // transition. Evaluated on the proposal round, so a re-proposal of an
+        // ordinary block past the boundary is refused like a fresh one.
+        if !self.epoch_gate_allows(prop.round, &b) {
+            self.maybe_repropose(&mut out);
+            return out;
+        }
+
+        // V1 + V2.
+        let tc_tip = tc.as_ref().and_then(|tc| tc.high_tip()).map(Tip::id);
+        if prop.round != self.round {
+            self.maybe_repropose(&mut out);
+            return out;
+        }
+        if let Some(vote) = self.safety.make_vote(prop.round, &b, tc_tip, self.me) {
+            if self.safety.is_below_lock(&b) {
+                self.votes_below_lock += 1;
+            }
+            self.voted_in_round = Some((prop.round, b.id()));
+            // The voted block is this node's tip while above its high QC.
+            self.high_tip = (b.round > self.high_qc.round).then_some(tip);
+            // Re-arm our own timer for this round.
+            out.push(Command::SetTimer(
+                prop.round,
+                self.pacemaker
+                    .timer_duration_led_by(prop.round, Some(leader)),
+            ));
+            // The vote is a BLS vote-key signature over the chain-bound
+            // vote_digest(chain, epoch, block_id, round) under Domain::Vote,
+            // where `round` is the proposal round.
+            let vd = self.vote_message(&vote.block_id, vote.round);
+            let sig = self.signer.sign_bls(Domain::Vote, &vd.0);
+            // The next leader extends `b`, so its liveness QC is `b.parent_qc`
+            // and `b`'s author counts as present.
+            let next = self.vset.leader_after(
+                Round(prop.round.0 + 1),
+                self.leader_mode,
+                Some(&b.parent_qc),
+                Some(b.author),
+            );
+            let vote = ConsensusMessage::Vote(Signed { inner: vote, sig });
+            // Also give the vote to this round's proposer (monad-bft routes
+            // votes to the current and the next leader). Any collector that
+            // reaches quorum forms the QC, so if the next leader is down the
+            // proposer still certifies the block and reports the QC in its
+            // timeout.
+            if leader != next {
+                out.push(Command::Send(leader, vote.clone()));
+            }
+            out.push(Command::Send(next, vote));
+        }
+        self.maybe_repropose(&mut out);
+        out
+    }
+
+    /// Whether `b`'s reconfiguration, if any, is authorized and admissible
+    /// (operator or evidence authorization, or the execution handover shape;
+    /// unconsumed evidence; proofs of possession; the locked transition).
+    pub(crate) fn reconfig_admissible(&self, b: &Block) -> bool {
         if let Some(rc) = &b.reconfig {
             // From the execution handover height the set is execution's: no
             // operator path, and the host has already checked it names the set
@@ -540,7 +751,7 @@ impl ConsensusCore {
                     .is_some_and(|from| b.height >= from);
             if execution_owned {
                 if !crate::reconfig::is_execution_reconfig(rc) {
-                    return out;
+                    return false;
                 }
             } else if !verify_reconfig_authorized(
                 &self.chain,
@@ -549,7 +760,7 @@ impl ConsensusCore {
                 self.epoch,
                 &self.operator_set,
             ) {
-                return out;
+                return false;
             }
             // Consumed-evidence replay protection: reject a reconfig that reuses an already-consumed
             // equivocation act — the same proof replayed to slash/remove the same
@@ -565,7 +776,7 @@ impl ConsensusCore {
                 self.consumed_evidence
                     .contains(&(v.voter, v.epoch, v.round.0))
             }) {
-                return out;
+                return false;
             }
             // Proof of possession on adoption: every member of the next set
             // must carry a BLS key with a valid proof of possession, so a
@@ -573,10 +784,10 @@ impl ConsensusCore {
             // reconfiguration. The check is local and independent of the
             // transitive-QC argument.
             if !azbft_crypto::aggregator::verify_vset_pops(&rc.next_set) {
-                return out;
+                return false;
             }
             if self.epoch_ending_round.is_some() && self.pending_reconfig.as_ref() != Some(rc) {
-                return out;
+                return false;
             }
             for m in rc.next_set.members() {
                 let id = &m.node_id;
@@ -584,142 +795,30 @@ impl ConsensusCore {
                     match self.jailed.get(id) {
                         Some(&until_epoch) if self.epoch >= until_epoch => {}
                         Some(_) => {
-                            return out;
+                            return false;
                         }
                         None => {
-                            return out;
+                            return false;
                         }
                     }
                 }
             }
         }
 
-        let parent_anchor = if b.parent_qc.round.0 == 0 {
-            Some(self.chain_anchor)
-        } else {
-            self.tree
-                .get(&b.parent_qc.block_id)
-                .map(ChainAnchorV2::from_block)
-        };
-        let Some(parent_anchor) = parent_anchor else {
-            return out;
-        };
-        if validate_block_header_v2(&b, parent_anchor, Some(now)).is_err() {
-            return out;
-        }
+        true
+    }
 
-        // Store, then verify-and-absorb the block's parent QC. process_qc does
-        // the crypto verification of parent_qc, so the lock the vote below
-        // relies on can only have been raised by a verified QC.
-        self.tree.insert(b.clone());
-        let parent_qc = b.parent_qc.clone();
-        // CRITICAL (qc-round-auth): the vote below relies on `b.parent_qc.round`
-        // (make_vote's lock check `parent_qc.round >= preferred_round`). That
-        // round is only trustworthy if parent_qc actually verifies — with
-        // `vote_digest` binding the round into the vote signature, a forged or
-        // round-relabelled parent_qc now fails verification in process_qc. Its
-        // failure must therefore GATE the vote: otherwise a Byzantine leader
-        // could present an unverifiable parent_qc carrying an inflated round to
-        // bypass the lock and admit conflicting commits. Genesis (round 0) is
-        // exempt (process_qc returns true for it).
-        if !self.process_qc(&parent_qc, &mut out) {
-            return out;
+    /// Epoch-boundary gate: once a reconfiguration is certified at round `r0`,
+    /// a block may be voted in a round above `r0 + 1` only when it carries the
+    /// exact certified transition.
+    pub(crate) fn epoch_gate_allows(&self, round: Round, b: &Block) -> bool {
+        match self.epoch_ending_round {
+            Some(r0) if round.0 > r0.0 + 1 => {
+                self.pending_reconfig.is_some()
+                    && b.reconfig.as_ref() == self.pending_reconfig.as_ref()
+            }
+            _ => true,
         }
-
-        // HIGH (round-proof, HotStuff round-proof rule): b.round must be
-        // JUSTIFIED — either by a QC at round-1 (parent_qc, verified just above) or
-        // by a valid TC for round-1. Without this a Byzantine leader could propose
-        // at an arbitrary future round, forcing honest nodes to jump
-        // last_voted_round and stalling the view (censorship griefing).
-        let tc_high_qc_round = if b.parent_qc.round.0 + 1 == b.round.0 {
-            // Consecutive: parent_qc directly justifies the round; a consecutive
-            // proposal carries no TC (matches the local proposal builder).
-            if prop.last_round_tc.is_some() {
-                return out;
-            }
-            None
-        } else {
-            // Non-consecutive: the round can only have advanced via timeout, so a
-            // TC proving a quorum timed out `b.round - 1` is required.
-            let Some(tc) = prop.last_round_tc.as_ref() else {
-                return out;
-            };
-            if tc.epoch != self.epoch || tc.round.0 + 1 != b.round.0 {
-                return out;
-            }
-            // A valid TC carries a quorum of BLS timeout signatures, each over
-            // the signer's reported high-QC round, and presents as `high_qc` the
-            // certificate of the highest round any signer reported.
-            if verify_timeout_cert(&self.chain, tc, &self.vset).is_err() {
-                return out;
-            }
-            // The first proposal after a view change must extend a QC at least
-            // as high as every high QC its TC's signers reported. With the vote
-            // clause of `make_vote_justified` this is the safety rule for such
-            // a proposal: one honest signer of any later TC voted the child of
-            // a committed block and reports at least its round (see that
-            // function for the argument). Such a proposal is then voted even by
-            // a validator whose lock is above its parent.
-            if b.parent_qc.round < tc.high_qc.round {
-                return out;
-            }
-            Some(tc.high_qc.round)
-        };
-
-        // Epoch-boundary gate: the adjacent child at R0+1 remains the preferred
-        // commit vehicle. If it times out, later rounds may progress only by
-        // re-emitting the exact certified transition. This preserves the old
-        // anti-fork property (no ordinary epoch-e tail can grow beyond the
-        // boundary) without making R0+1 a single liveness point. A QC for a
-        // retry moves `epoch_ending_round`, opening exactly one adjacent-child
-        // round for the existing two-chain ECC.
-        if let Some(r0) = self.epoch_ending_round {
-            if b.round.0 > r0.0 + 1
-                && (self.pending_reconfig.is_none()
-                    || b.reconfig.as_ref() != self.pending_reconfig.as_ref())
-            {
-                return out;
-            }
-        }
-
-        // Rule 1: may we vote? (round-monotone AND extends the lock, or the
-        // timeout certificate justifying the round; see make_vote_justified.)
-        if let Some(vote) = self
-            .safety
-            .make_vote_justified(&b, self.me, tc_high_qc_round)
-        {
-            // Re-arm our own timer for this block's round.
-            out.push(Command::SetTimer(
-                b.round,
-                self.pacemaker
-                    .timer_duration_led_by(b.round, Some(b.author)),
-            ));
-            // The vote is a BLS vote-key signature over the chain-bound
-            // vote_digest(chain, epoch, block_id, round) under Domain::Vote —
-            // binding the round so a valid QC cannot be relabelled — matching
-            // how the QC verifier checks an aggregated cert.
-            let vd = self.vote_message(&vote.block_id, vote.round);
-            let sig = self.signer.sign_bls(Domain::Vote, &vd.0);
-            // The next leader extends `b`, so its liveness QC is `b.parent_qc`, which
-            // is known now — before any QC on `b` exists.
-            let next = self.vset.leader_after(
-                Round(b.round.0 + 1),
-                self.leader_mode,
-                Some(&b.parent_qc),
-                Some(b.author),
-            );
-            let vote = ConsensusMessage::Vote(Signed { inner: vote, sig });
-            // Also give the vote to the block's own leader (monad-bft routes votes
-            // to the current and the next leader). Any collector that reaches quorum
-            // forms the QC, so if the next leader is down the current one still
-            // certifies `b`, enters the next round and carries the QC in its
-            // timeout's `high_qc`: the TC then extends `b` instead of dropping it.
-            if b.author != next {
-                out.push(Command::Send(b.author, vote.clone()));
-            }
-            out.push(Command::Send(next, vote));
-        }
-        out
     }
 
     /// The BLS vote key of a member, decoded.
@@ -750,7 +849,12 @@ impl ConsensusCore {
     /// Batch-verify the unverified entries of `entries`, all over `msg`, drop
     /// the invalid ones and mark the rest verified. One aggregate check when all
     /// are valid; bisection otherwise.
-    fn settle_same_message(&self, domain: Domain, msg: &Hash, entries: &mut Vec<CollectedSig>) {
+    pub(crate) fn settle_same_message(
+        &self,
+        domain: Domain,
+        msg: &Hash,
+        entries: &mut Vec<CollectedSig>,
+    ) {
         let pending: Vec<usize> = (0..entries.len())
             .filter(|i| !entries[*i].verified)
             .collect();
@@ -782,7 +886,7 @@ impl ConsensusCore {
         });
     }
 
-    fn stake_of_entries<'a>(&self, signers: impl Iterator<Item = &'a NodeId>) -> u64 {
+    pub(crate) fn stake_of_entries<'a>(&self, signers: impl Iterator<Item = &'a NodeId>) -> u64 {
         signers.map(|n| self.vset.stake_of(n).unwrap_or(0)).sum()
     }
 
@@ -887,142 +991,53 @@ impl ConsensusCore {
         out
     }
 
-    /// Freeze the signed header fields and exact parent token before an
-    /// execution adapter is asked to prepare transaction bytes.
-    pub fn proposal_build_context(
+    /// This node's signed timeout for `round`, reporting its current high
+    /// extension (its high tip, else its high QC), with `tip_vote` attached.
+    pub(crate) fn own_timeout(
         &self,
         round: Round,
-        parent: &QuorumCert,
-        now: LogicalTime,
-    ) -> Option<ProposalBuildContext> {
-        if round != self.round
-            || self.leader_after_parent(round, parent) != Some(self.me)
-            || parent != &self.high_qc
-        {
-            return None;
-        }
-        let parent_anchor = if parent.round.0 == 0 {
-            self.chain_anchor
-        } else {
-            ChainAnchorV2::from_block(self.tree.get(&parent.block_id)?)
-        };
-        let next_anchor = parent_anchor.next_for_proposal(now).ok()?;
-        Some(ProposalBuildContext {
-            epoch: self.epoch,
-            round,
-            parent: parent.clone(),
-            height: next_anchor.height,
-            timestamp_ms: next_anchor.timestamp_ms,
-            proposer: self.me,
-        })
-    }
-
-    /// Payload-ready path (run by the round leader after it asked for a
-    /// payload): re-check the frozen parent token, build the exact prepared
-    /// header, attach the justifying TC, sign, and broadcast the proposal.
-    pub(crate) fn on_payload_ready(
-        &mut self,
-        context: ProposalBuildContext,
-        payload: Vec<u8>,
-        now: LogicalTime,
-    ) -> Vec<Command> {
-        let mut out = Vec::new();
-        // An async Prepare result is stale as soon as epoch, round, leader or
-        // high-QC changes. It must never attach to the newer consensus state.
-        if context.epoch != self.epoch
-            || context.round != self.round
-            || self.leader_after_parent(context.round, &context.parent) != Some(self.me)
-            || context.proposer != self.me
-            || context.parent != self.high_qc
-        {
-            return out;
-        }
-        let parent_anchor = if context.parent.round.0 == 0 {
-            self.chain_anchor
-        } else {
-            let Some(parent) = self.tree.get(&context.parent.block_id) else {
-                return out;
-            };
-            ChainAnchorV2::from_block(parent)
-        };
-        // From the execution handover an operator request staged earlier can
-        // no longer be voted. Drop it unless it is already certified.
-        if self.epoch_ending_round.is_none()
-            && self
-                .execution_reconfig_from
-                .is_some_and(|from| context.height >= from)
-            && self
-                .pending_reconfig
-                .as_ref()
-                .is_some_and(|rc| !crate::reconfig::is_execution_reconfig(rc))
-        {
-            self.pending_reconfig = None;
-        }
-        let block = Block {
-            header_version: BLOCK_HEADER_VERSION_V2,
-            height: context.height,
-            timestamp_ms: context.timestamp_ms,
-            epoch: self.epoch,
-            round: context.round,
-            parent_qc: context.parent.clone(),
-            payload_hash: blake3_id(&payload),
-            author: self.me,
-            // Before certification this carries a staged request. Afterwards
-            // it carries the immutable, certified request again so a timeout
-            // cannot permanently close the only adjacent-child window.
-            reconfig: self.pending_reconfig.clone(),
-        };
-        if validate_block_header_v2(&block, parent_anchor, Some(now)).is_err() {
-            return out;
-        }
-        // Attach the TC only when the round was reached via TIMEOUT — i.e. this is
-        // NOT a consecutive extension of high_qc — AND the TC justifies exactly
-        // this round jump (tc.round + 1 == round). A consecutive proposal must
-        // carry no TC: on_proposal's round-proof (and the proposal admission rule)
-        // rejects consecutive+TC.
-        let last_round_tc = if context.parent.round.0 + 1 == context.round.0 {
-            None
-        } else {
-            self.high_tc
-                .clone()
-                .filter(|tc| tc.round.0 + 1 == context.round.0)
-        };
-        let prop = Proposal {
-            block,
-            last_round_tc,
-        };
-        let sig = self.signer.sign(
-            Domain::Proposal,
-            &proposal_signing_bytes(&self.chain, &prop),
-        );
-        out.push(Command::Broadcast(ConsensusMessage::Proposal(Signed {
-            inner: prop,
-            sig,
-        })));
-        out
-    }
-
-    /// This node's signed timeout for `round`, reporting its current high QC.
-    fn own_timeout(&self, round: Round) -> Signed<Timeout> {
+        tip_vote: Option<[u8; BLS_SIGNATURE_BYTES]>,
+    ) -> Signed<Timeout> {
+        let high_extend = self.high_extend();
+        let rank = high_extend.rank();
         let info = TimeoutInfo {
             epoch: self.epoch,
             round,
-            high_qc_round: self.high_qc.round,
-            high_tip_round: Round(0),
+            high_qc_round: rank.qc_round(),
+            high_tip_round: rank.tip_round(),
         };
         // Signed with the BLS vote key over the chain-bound statement, which
-        // includes the reported high-QC round.
+        // includes the reported ranks.
         let sig = self
             .signer
             .sign_bls(Domain::Timeout, &timeout_digest(&self.chain, &info).0);
         Signed {
             inner: Timeout {
                 info,
-                high_qc: self.high_qc.clone(),
+                high_extend,
+                tip_vote,
                 sender: self.me,
             },
             sig,
         }
+    }
+
+    /// The vote for this node's high tip at `round` to attach to its timeout
+    /// for `round`, if allowed: it must be this node's one vote of the round
+    /// (see [`SafetyRules::may_tip_vote`]) and the tip must pass the
+    /// epoch-ending gate at `round`. Call before marking `round` timed out.
+    pub(crate) fn tip_vote_for(&self, round: Round) -> Option<[u8; BLS_SIGNATURE_BYTES]> {
+        let tip = self.high_tip.as_ref()?;
+        let voted_this_round = self.voted_in_round == Some((round, tip.id()));
+        if !self
+            .safety
+            .may_tip_vote(round, &tip.block, voted_this_round)
+            || !self.epoch_gate_allows(round, &tip.block)
+        {
+            return None;
+        }
+        let vd = self.vote_message(&tip.id(), round);
+        self.signer.sign_bls(Domain::Vote, &vd.0).try_into().ok()
     }
 
     /// Verify one timeout signature individually.
@@ -1039,17 +1054,19 @@ impl ConsensusCore {
     }
 
     /// Local-timeout path: if the fired timer is for the current round, bump
-    /// the pacemaker backoff and broadcast a `Timeout` carrying our `high_qc`.
+    /// the pacemaker backoff and broadcast a `Timeout` reporting our high
+    /// extension, with a vote for our tip at this round when allowed.
     pub(crate) fn on_local_timeout(&mut self, r: Round) -> Vec<Command> {
         let mut out = Vec::new();
         // Ignore a stale timer for a round we've already left.
         if r != self.round {
             return out;
         }
+        let tip_vote = self.tip_vote_for(r);
         self.safety.mark_timeout(r);
         self.pacemaker.on_local_timeout(r);
         // Its leader's proposal never came: count the leader silent, once a round.
-        let leader = self.leader_after_parent(r, &self.high_qc);
+        let leader = self.current_leader();
         if self.proposal_seen < r && self.silent_counted < r {
             self.silent_counted = r;
             if let Some(leader) = leader {
@@ -1060,7 +1077,7 @@ impl ConsensusCore {
         self.stale_answered.clear();
         self.stuck_in_round = true;
         out.push(Command::Broadcast(ConsensusMessage::Timeout(
-            self.own_timeout(r),
+            self.own_timeout(r, tip_vote),
         )));
         // Self re-arm with backed-off duration (pacemaker already counted this
         // timeout). Hosts only deliver timers; they never re-arm.
@@ -1071,16 +1088,57 @@ impl ConsensusCore {
         out
     }
 
-    /// Remote-timeout path (run by anyone collecting timeouts): absorb the QC
-    /// the timeout carries (verified via [`process_qc`]), collect the timeout,
-    /// and once verified stake crosses quorum build the TC, adopt it as
-    /// `high_tc`, and advance to `round + 1`.
+    /// Verify and absorb the high extension a timeout carries: its QC, or its
+    /// tip (whose parent QC is absorbed, and whose block enters the tree when
+    /// its parent is known). A tip justified by a no-tip certificate also
+    /// carries a timeout certificate for the round before it, which is absorbed
+    /// too, so a validator stuck in that round moves on.
+    fn absorb_high_extend(&mut self, high_extend: &HighExtend, out: &mut Vec<Command>) -> bool {
+        match high_extend {
+            HighExtend::Qc(qc) => self.process_qc(qc, out),
+            HighExtend::Tip(tip) => {
+                if tip.block.epoch != self.epoch || !self.tip_verified(tip) {
+                    return false;
+                }
+                self.admit_tip(tip);
+                if !self.process_qc(&tip.block.parent_qc, out) {
+                    return false;
+                }
+                if let Some(FreshCert::NoTip(cert)) = tip.fresh.as_deref() {
+                    if cert.round >= self.round {
+                        let tc = cert.to_timeout_cert();
+                        self.process_tc(&tc, out);
+                    }
+                }
+                true
+            }
+        }
+    }
+
+    /// Insert a verified tip's block into the tree when its parent is known and
+    /// its header is valid against it (no clock: it may be re-proposed later),
+    /// so a QC formed for it can commit its parent.
+    pub(crate) fn admit_tip(&mut self, tip: &Tip) {
+        if tip.block.epoch != self.epoch || self.tree.get(&tip.id()).is_some() {
+            return;
+        }
+        if let Some(parent) = self.parent_anchor(&tip.block) {
+            if validate_block_header_v2(&tip.block, parent, None).is_ok() {
+                self.tree.insert(tip.block.clone());
+            }
+        }
+    }
+
+    /// Remote-timeout path (run by anyone collecting timeouts): absorb the
+    /// extension the timeout carries (verified), count a carried tip vote as a
+    /// vote, collect the timeout, and once verified stake crosses quorum build
+    /// the TC, adopt it as `high_tc`, and advance to `round + 1`.
     ///
     /// A timeout is collected only when its signed statement is well formed
-    /// and matches its carried QC (`info.high_qc_round == high_qc.round`, below
-    /// the timed-out round). Signatures are verified optimistically, as for
-    /// votes: collected timeouts are batch-verified (grouped by statement) only
-    /// when a threshold decision depends on them.
+    /// and its rank equals the rank of its carried extension. Signatures are
+    /// verified optimistically, as for votes: collected timeouts are
+    /// batch-verified (grouped by statement) only when a threshold decision
+    /// depends on them.
     pub(crate) fn on_remote_timeout(&mut self, st: Signed<Timeout>) -> Vec<Command> {
         let mut out = Vec::new();
         let t = st.inner;
@@ -1097,14 +1155,16 @@ impl ConsensusCore {
         // restart it lost the timeouts it had collected, and this node, already
         // past that round, will not time it out again, so neither side can finish
         // a certificate. Answer with this node's timeout for that round and its
-        // high_qc: with the others' timeouts the peer forms the TC, and the QC
-        // moves it on if the round ended with one. This node cannot vote in a
-        // round it has left, so the timeout promises nothing new. Each
-        // (sender, round) is answered once per round or local timeout of this
-        // node, so an answer reaching a validator that has also moved on is not
-        // answered back in a loop. Only a node that has itself timed out its
-        // current round answers, only for rounds just behind this one, and only
-        // for an individually verified timeout.
+        // high extension: with the others' timeouts the peer forms the TC, and
+        // the carried certificates move it on if the round ended with one. The
+        // answer reports this node's current rank, never a lower one, and
+        // carries no tip vote (this node may have voted in that round). This
+        // node cannot vote in a round it has left, so the timeout promises
+        // nothing new. Each (sender, round) is answered once per round or local
+        // timeout of this node, so an answer reaching a validator that has also
+        // moved on is not answered back in a loop. Only a node that has itself
+        // timed out its current round answers, only for rounds just behind this
+        // one, and only for an individually verified timeout.
         if round < self.round
             && self.round.0 - round.0 <= STALE_ANSWER_WINDOW
             && t.sender != self.me
@@ -1117,21 +1177,41 @@ impl ConsensusCore {
             }
             out.push(Command::Send(
                 t.sender,
-                ConsensusMessage::Timeout(self.own_timeout(round)),
+                ConsensusMessage::Timeout(self.own_timeout(round, None)),
             ));
             return out;
         }
 
-        // Absorb the timeout's carried high_qc — process_qc verifies it (so an
-        // unverified QC riding in on a timeout can't move our lock) and may
+        // The signed rank must be the rank of the carried extension.
+        if t.high_extend.rank() != t.info.rank() {
+            return out;
+        }
+        // Absorb the carried extension — verified first, so an unverified QC
+        // or tip riding in on a timeout cannot move our state — which may
         // commit / advance.
-        let qc_ok = self.process_qc(&t.high_qc, &mut out);
-        if !qc_ok
-            || t.info.high_qc_round != t.high_qc.round
+        if !self.absorb_high_extend(&t.high_extend, &mut out)
             || !timeout_info_is_well_formed(&t.info)
             || self.tc_formed.contains_key(&round)
         {
             return out;
+        }
+
+        // A carried tip vote is the sender's vote for its tip in this round
+        // (MonadBFT's backup QC): collect it like any vote.
+        if let (Some(tip_sig), HighExtend::Tip(tip)) = (t.tip_vote, &t.high_extend) {
+            let vote = Signed {
+                inner: Vote {
+                    epoch: self.epoch,
+                    block_id: tip.id(),
+                    round,
+                    voter: t.sender,
+                },
+                sig: tip_sig.to_vec(),
+            };
+            out.extend(self.on_vote(vote));
+            if self.tc_formed.contains_key(&round) {
+                return out;
+            }
         }
 
         let mut entries = self.timeouts.remove(&round).unwrap_or_default();
@@ -1142,7 +1222,7 @@ impl ConsensusCore {
                 verified: false,
             },
             info: t.info,
-            high_qc: t.high_qc.clone(),
+            high_extend: t.high_extend.clone(),
         };
         match entries.iter().position(|e| e.sig.signer == t.sender) {
             Some(i) if entries[i].sig.verified || entries[i].sig.sig == st.sig => {}
@@ -1178,56 +1258,60 @@ impl ConsensusCore {
                 .map(|e| &e.sig.signer),
         );
         if relay_possible && power >= relay_threshold {
+            let tip_vote = self.tip_vote_for(round);
             self.safety.mark_timeout(round);
             out.push(Command::Broadcast(ConsensusMessage::Timeout(
-                self.own_timeout(round),
+                self.own_timeout(round, tip_vote),
             )));
         }
 
         if power >= quorum {
             let verified: Vec<&CollectedTimeout> =
                 entries.iter().filter(|e| e.sig.verified).collect();
-            // The TC carries the highest high_qc among the timeouts it
-            // aggregates, so the next leader proposes on the freshest cert. Every
-            // collected high_qc passed `process_qc` above.
-            let best_high_qc = verified
+            // The TC carries the extension of the highest rank among the
+            // timeouts it aggregates (every one passed `absorb_high_extend`).
+            // Distinct tips of equal rank arise only from an equivocating
+            // leader or a tip signed by a member that was not the round's
+            // leader (its schedule is checked only once its parent is known).
+            // Any of them is valid; this node prefers one it could re-propose
+            // itself, then the smallest block id.
+            let Some(max) = verified.iter().map(|e| e.info.rank()).max() else {
+                self.timeouts.insert(round, entries);
+                return out;
+            };
+            let Some(high_extend) = verified
                 .iter()
-                .map(|e| e.high_qc.clone())
-                .max_by_key(|q| q.round.0)
-                .unwrap_or_else(QuorumCert::genesis);
+                .filter(|e| e.info.rank() == max)
+                .map(|e| &e.high_extend)
+                .min_by_key(|he| match he {
+                    HighExtend::Qc(_) => (false, Hash::default()),
+                    HighExtend::Tip(tip) => (!self.tip_schedule_valid(tip), tip.id()),
+                })
+                .cloned()
+            else {
+                self.timeouts.insert(round, entries);
+                return out;
+            };
             let signed: Vec<(NodeId, TimeoutInfo, Vec<u8>)> = verified
                 .iter()
                 .map(|e| (e.sig.signer, e.info, e.sig.sig.clone()))
                 .collect();
-            let Some(tc) = aggregate_timeout_cert(
-                &self.vset,
-                self.epoch,
-                round,
-                &signed,
-                best_high_qc.clone(),
-            ) else {
+            let Some(tc) =
+                aggregate_timeout_cert(&self.vset, self.epoch, round, &signed, high_extend)
+            else {
                 self.timeouts.insert(round, entries);
                 return out;
             };
             // Built only from verified timeouts, so this holds by construction;
             // checked anyway so this node never adopts or relays a certificate
             // its peers would reject.
-            if verify_timeout_cert(&self.chain, &tc, &self.vset).is_err() {
+            if !self.tc_verified(&tc) {
                 self.timeouts.insert(round, entries);
                 return out;
             }
-            // Keep the proposal parent and the TC's certified high-QC in lockstep.
-            if best_high_qc.round >= self.high_qc.round {
-                self.high_qc = best_high_qc;
-            }
             self.tc_formed.insert(round, ());
             self.timeouts.insert(round, entries);
-            // Adopt as high_tc only if it is the freshest TC seen (monotonic, like
-            // high_qc): a late TC for an older round must not clobber a newer one.
-            if self.high_tc.as_ref().is_none_or(|h| tc.round > h.round) {
-                self.high_tc = Some(tc);
-            }
-            self.advance_round(Round(round.0 + 1), RoundExit::TimedOut, &mut out);
+            self.process_tc(&tc, &mut out);
             return out;
         }
         self.timeouts.insert(round, entries);
@@ -1280,6 +1364,87 @@ impl ConsensusCore {
             self.verified_qcs.pop_front();
         }
         self.verified_qcs.push_back(id);
+    }
+
+    /// Verify a tip of this epoch statelessly (see
+    /// [`verify_tip`](azbft_crypto::aggregator::verify_tip)), using the QC and
+    /// tip verification caches.
+    pub(crate) fn tip_verified(&mut self, tip: &Tip) -> bool {
+        if tip.block.epoch != self.epoch {
+            return false;
+        }
+        let id = blake3_id(tip);
+        if self.verified_tips.contains(&id) {
+            return true;
+        }
+        // The QCs a tip carries (its parent QC, and a no-tip certificate's high
+        // QC) are checked through the cache first; the stateless check then
+        // only looks them up.
+        let mut qcs = vec![tip.block.parent_qc.clone()];
+        if let Some(FreshCert::NoTip(cert)) = tip.fresh.as_deref() {
+            qcs.push(cert.high_qc.clone());
+        }
+        let checked: Vec<(QuorumCert, bool)> = qcs
+            .into_iter()
+            .map(|qc| {
+                let ok = self.qc_or_genesis_verified(&qc);
+                (qc, ok)
+            })
+            .collect();
+        let ok = verify_tip_with(&self.chain, tip, &self.vset, &mut |qc| {
+            checked.iter().any(|(known, ok)| *ok && known == qc)
+        })
+        .is_ok();
+        if ok {
+            self.remember_verified_tip(tip);
+        }
+        ok
+    }
+
+    /// Record a tip encoding as verified (bounded FIFO).
+    pub(crate) fn remember_verified_tip(&mut self, tip: &Tip) {
+        let id = blake3_id(tip);
+        if self.verified_tips.contains(&id) {
+            return;
+        }
+        if self.verified_tips.len() >= VERIFIED_TIP_CACHE {
+            self.verified_tips.pop_front();
+        }
+        self.verified_tips.push_back(id);
+    }
+
+    /// Verify a timeout certificate of this epoch completely (as
+    /// [`verify_timeout_cert`](azbft_crypto::aggregator::verify_timeout_cert)
+    /// does), using the QC and tip verification caches.
+    pub(crate) fn tc_verified(&mut self, tc: &TimeoutCert) -> bool {
+        if tc.epoch != self.epoch {
+            return false;
+        }
+        let Ok(max) = verify_timeout_groups(
+            &self.chain,
+            tc.epoch,
+            tc.round,
+            &tc.groups,
+            &tc.agg_sig,
+            &self.vset,
+        ) else {
+            return false;
+        };
+        if tc.high_extend.rank() != max {
+            return false;
+        }
+        match &tc.high_extend {
+            HighExtend::Qc(qc) => self.qc_or_genesis_verified(qc),
+            HighExtend::Tip(tip) => self.tip_verified(tip),
+        }
+    }
+
+    /// [`qc_verified`](Self::qc_verified), accepting the exact genesis QC.
+    pub(crate) fn qc_or_genesis_verified(&mut self, qc: &QuorumCert) -> bool {
+        if qc.round.0 == 0 {
+            return *qc == QuorumCert::genesis();
+        }
+        self.qc_verified(qc)
     }
 
     /// Verify a non-genesis QC of this epoch, using the verification cache.

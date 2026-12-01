@@ -44,7 +44,8 @@ responsibilities and are outside this source distribution.
 
 - **Proposed:** a leader has signed and distributed a candidate block.
 - **Certified:** a valid quorum certificate (QC) names the block and round.
-- **Finalized:** a valid adjacent-round two-chain commits the parent block.
+- **Finalized:** two valid QCs in consecutive rounds, the later over a child of
+  the earlier one's block, commit that block (the parent).
 - **Ordered:** the ancestor-first sequence of finalized blocks emitted through
   `Command::Commit`. In this version ordering and finality occur at the same
   core transition.

@@ -1,6 +1,8 @@
 use crate::event::Duration;
+use azbft_safety::NoEndorseMark;
 use azbft_types::{
-    evidence::EquivocationProof, Block, CommitCert, ConsensusMessage, NodeId, QuorumCert, Round,
+    evidence::EquivocationProof, Block, CommitCert, ConsensusMessage, NodeId, QuorumCert, Rank,
+    Round, Tip,
 };
 
 /// The payload of `Command::Commit`: a committed block and its linked
@@ -24,15 +26,19 @@ pub struct CommittedBlock {
 /// A durable snapshot of the safety-critical state a node must persist before
 /// emitting any message that depends on it.
 ///
-/// `{epoch, last_voted_round, preferred_round}` are the safety watermarks:
-/// restoring them prevents double voting and lock violations across a crash.
-/// `lock_qc` is the verified QC that set `preferred_round`, and `lock_block`
-/// the block it certifies when this node held it. They are needed for
-/// liveness: after a restart that loses every in-memory certificate (for
-/// example a whole-cluster restart), a node must still be able to report, and
-/// build on, the certificate its lock refers to — otherwise every proposal it
-/// could see extends a lower QC, which its own lock refuses. Restore them with
-/// [`ConsensusCore::restore_lock`](crate::ConsensusCore::restore_lock).
+/// * `last_voted_round` (votes, timeouts, tip votes), `last_proposed_round`
+///   and `no_endorse` keep a restarted validator from voting, proposing or
+///   sending a no-endorsement twice in one round.
+/// * `high_qc` and `high_tip` keep it reporting, in every later timeout, at
+///   least the rank it reported before the crash. Safety rests on this: every
+///   honest voter of a committed block's certified child keeps reporting a rank
+///   at least that child's, so any later timeout certificate names an extension
+///   of the committed block (see the protocol specification). `high_qc_block`
+///   is the block `high_qc` certifies, when held; it lets the validator build on
+///   that QC when no peer still holds the block.
+///
+/// Restore with [`ConsensusCore::with_signer_restored`](crate::ConsensusCore::with_signer_restored)
+/// and [`ConsensusCore::restore_safety_certificates`](crate::ConsensusCore::restore_safety_certificates).
 ///
 /// borsh-serializable so the driver can atomically write it to a small file
 /// (no RocksDB) and `load` it back on startup.
@@ -40,11 +46,34 @@ pub struct CommittedBlock {
 pub struct SafetySnapshot {
     pub epoch: u64,
     pub last_voted_round: Round,
-    pub preferred_round: Round,
-    /// The QC at `preferred_round` (the genesis QC while the lock is 0).
-    pub lock_qc: QuorumCert,
-    /// The block `lock_qc` certifies, if this node held it when locking.
-    pub lock_block: Option<Block>,
+    pub last_proposed_round: Round,
+    pub no_endorse: Option<NoEndorseMark>,
+    pub high_qc: QuorumCert,
+    pub high_qc_block: Option<Block>,
+    pub high_tip: Option<Tip>,
+}
+
+impl SafetySnapshot {
+    /// A fresh snapshot for `epoch`: no votes, the genesis QC, no tip.
+    pub fn genesis(epoch: u64) -> Self {
+        Self {
+            epoch,
+            last_voted_round: Round(0),
+            last_proposed_round: Round(0),
+            no_endorse: None,
+            high_qc: QuorumCert::genesis(),
+            high_qc_block: None,
+            high_tip: None,
+        }
+    }
+
+    /// The rank this snapshot's validator reported in its timeouts.
+    pub fn rank(&self) -> Rank {
+        match &self.high_tip {
+            Some(tip) if tip.block.round > self.high_qc.round => tip.rank(),
+            _ => Rank::Qc(self.high_qc.round),
+        }
+    }
 }
 
 /// Immutable leader context chosen before external proposal preparation.
@@ -80,8 +109,8 @@ pub enum Command {
     /// `handle()` call changed the safety snapshot, so every dependent outbound
     /// message in that batch is sequenced after the snapshot is durable. The
     /// driver performs the atomic write+fsync; the deterministic devnet treats it
-    /// as a no-op.
-    Persist(SafetySnapshot),
+    /// as a no-op. Boxed: the snapshot carries a QC, a block and a tip.
+    Persist(Box<SafetySnapshot>),
     /// A validator was caught double-signing: two conflicting votes for the
     /// same (voter, epoch, round) with distinct block_ids, both validly signed.
     /// Emitted by `on_vote` when the equivocation-detection side branch fires.

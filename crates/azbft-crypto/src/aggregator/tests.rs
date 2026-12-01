@@ -191,7 +191,14 @@ fn two_group_tc(validators: &[TestValidator], vset: &ValidatorSet) -> TimeoutCer
         timeout(&validators[2], &info(1, 7, 5)),
         timeout(&validators[1], &info(1, 7, 3)),
     ];
-    aggregate_timeout_cert(vset, 1, Round(7), &entries, qc(validators, vset, 1, 5)).unwrap()
+    aggregate_timeout_cert(
+        vset,
+        1,
+        Round(7),
+        &entries,
+        HighExtend::Qc(qc(validators, vset, 1, 5)),
+    )
+    .unwrap()
 }
 
 #[test]
@@ -210,10 +217,12 @@ fn grouped_timeout_cert_round_trips() {
 fn timeout_cert_with_a_lower_high_qc_than_reported_is_rejected() {
     let (validators, vset) = setup(4);
     let mut tc = two_group_tc(&validators, &vset);
-    tc.high_qc = qc(&validators, &vset, 1, 3);
+    tc.high_extend = HighExtend::Qc(qc(&validators, &vset, 1, 3));
     assert_eq!(
         verify_timeout_cert(&CHAIN, &tc, &vset),
-        Err(AggError::Malformed("high QC is not the highest reported"))
+        Err(AggError::Malformed(
+            "high extension is not the highest reported"
+        ))
     );
     // nor can the former build one
     let entries = vec![
@@ -221,10 +230,14 @@ fn timeout_cert_with_a_lower_high_qc_than_reported_is_rejected() {
         timeout(&validators[2], &info(1, 7, 5)),
         timeout(&validators[1], &info(1, 7, 3)),
     ];
-    assert!(
-        aggregate_timeout_cert(&vset, 1, Round(7), &entries, qc(&validators, &vset, 1, 3))
-            .is_none()
-    );
+    assert!(aggregate_timeout_cert(
+        &vset,
+        1,
+        Round(7),
+        &entries,
+        HighExtend::Qc(qc(&validators, &vset, 1, 3))
+    )
+    .is_none());
 }
 
 #[test]
@@ -238,7 +251,7 @@ fn timeout_cert_rank_relabelling_is_rejected() {
         high_tip_round: Round(0),
         signers: SignerBitmap::from_indices(4, [0, 1, 2]).unwrap(),
     }];
-    relabelled.high_qc = qc(&validators, &vset, 1, 3);
+    relabelled.high_extend = HighExtend::Qc(qc(&validators, &vset, 1, 3));
     assert_eq!(
         verify_timeout_cert(&CHAIN, &relabelled, &vset),
         Err(AggError::BadSig)
@@ -246,7 +259,7 @@ fn timeout_cert_rank_relabelling_is_rejected() {
     // lower the reported round of a group
     let mut lowered = tc.clone();
     lowered.groups[1].high_qc_round = Round(4);
-    lowered.high_qc = qc(&validators, &vset, 1, 4);
+    lowered.high_extend = HighExtend::Qc(qc(&validators, &vset, 1, 4));
     assert_eq!(
         verify_timeout_cert(&CHAIN, &lowered, &vset),
         Err(AggError::BadSig)
@@ -287,10 +300,16 @@ fn timeout_cert_shape_violations_are_rejected() {
     no_groups.groups.clear();
     assert!(verify_timeout_cert(&CHAIN, &no_groups, &vset).is_err());
 
-    let mut tip_reported = tc.clone();
-    tip_reported.groups[1].high_tip_round = Round(6);
+    let mut tip_above_round = tc.clone();
+    tip_above_round.groups[1].high_tip_round = Round(8);
     assert_eq!(
-        verify_timeout_cert(&CHAIN, &tip_reported, &vset),
+        verify_timeout_cert(&CHAIN, &tip_above_round, &vset),
+        Err(AggError::Malformed("timeout statement"))
+    );
+    let mut tip_not_above_qc = tc.clone();
+    tip_not_above_qc.groups[1].high_tip_round = Round(5);
+    assert_eq!(
+        verify_timeout_cert(&CHAIN, &tip_not_above_qc, &vset),
         Err(AggError::Malformed("timeout statement"))
     );
 
@@ -316,8 +335,14 @@ fn timeout_cert_below_quorum_or_wrong_context_is_rejected() {
         timeout(&validators[0], &info(1, 7, 3)),
         timeout(&validators[1], &info(1, 7, 3)),
     ];
-    let short =
-        aggregate_timeout_cert(&vset, 1, Round(7), &entries, qc(&validators, &vset, 1, 3)).unwrap();
+    let short = aggregate_timeout_cert(
+        &vset,
+        1,
+        Round(7),
+        &entries,
+        HighExtend::Qc(qc(&validators, &vset, 1, 3)),
+    )
+    .unwrap();
     assert_eq!(
         verify_timeout_cert(&CHAIN, &short, &vset),
         Err(AggError::BelowQuorum { got: 2, need: 3 })
@@ -338,7 +363,9 @@ fn timeout_cert_below_quorum_or_wrong_context_is_rejected() {
     tampered.agg_sig = [0; BLS_SIGNATURE_BYTES];
     assert!(verify_timeout_cert(&CHAIN, &tampered, &vset).is_err());
     let mut forged_qc = tc;
-    forged_qc.high_qc.agg.agg_sig[10] ^= 1;
+    if let HighExtend::Qc(qc) = &mut forged_qc.high_extend {
+        qc.agg.agg_sig[10] ^= 1;
+    }
     assert!(verify_timeout_cert(&CHAIN, &forged_qc, &vset).is_err());
 }
 
@@ -350,10 +377,19 @@ fn timeout_cert_over_genesis_requires_the_exact_genesis_qc() {
         .take(3)
         .map(|v| timeout(v, &info(0, 1, 0)))
         .collect();
-    let tc = aggregate_timeout_cert(&vset, 0, Round(1), &entries, QuorumCert::genesis()).unwrap();
+    let tc = aggregate_timeout_cert(
+        &vset,
+        0,
+        Round(1),
+        &entries,
+        HighExtend::Qc(QuorumCert::genesis()),
+    )
+    .unwrap();
     assert_eq!(verify_timeout_cert(&CHAIN, &tc, &vset), Ok(()));
     let mut fake = tc;
-    fake.high_qc.block_id = Hash([1; 32]);
+    if let HighExtend::Qc(qc) = &mut fake.high_extend {
+        qc.block_id = Hash([1; 32]);
+    }
     assert!(verify_timeout_cert(&CHAIN, &fake, &vset).is_err());
 }
 
@@ -368,8 +404,14 @@ fn timeout_cert_former_skips_foreign_and_malformed_entries() {
     entries.push(timeout(&validators[3], &info(1, 6, 3))); // other round
     entries.push(timeout(&validators[3], &info(1, 7, 7))); // not below the round
     entries.push(entries[0].clone()); // repeat
-    let tc =
-        aggregate_timeout_cert(&vset, 1, Round(7), &entries, qc(&validators, &vset, 1, 3)).unwrap();
+    let tc = aggregate_timeout_cert(
+        &vset,
+        1,
+        Round(7),
+        &entries,
+        HighExtend::Qc(qc(&validators, &vset, 1, 3)),
+    )
+    .unwrap();
     assert_eq!(tc.groups.len(), 1);
     assert_eq!(tc.groups[0].signers.count(), 3);
     assert_eq!(verify_timeout_cert(&CHAIN, &tc, &vset), Ok(()));
@@ -403,7 +445,7 @@ fn timeout_cert_with_a_cancelling_pair_of_keys_in_one_group_verifies() {
     };
     let mut entries = vec![timeout(&a, &info(1, 7, 0)), timeout(&b, &info(1, 7, 0))];
     entries.extend(honest.iter().take(3).map(|h| timeout(h, &info(1, 7, 3))));
-    let tc = aggregate_timeout_cert(&vset, 1, Round(7), &entries, high_qc).unwrap();
+    let tc = aggregate_timeout_cert(&vset, 1, Round(7), &entries, HighExtend::Qc(high_qc)).unwrap();
     assert_eq!(tc.groups.len(), 2);
     assert_eq!(verify_timeout_cert(&CHAIN, &tc, &vset), Ok(()));
 
@@ -423,7 +465,7 @@ fn timeout_cert_groups_with_an_equal_rank_are_rejected_as_unsorted() {
     let tc = two_group_tc(&validators, &vset);
     let mut equal = tc.clone();
     equal.groups[1].high_qc_round = Round(3);
-    equal.high_qc = qc(&validators, &vset, 1, 3);
+    equal.high_extend = HighExtend::Qc(qc(&validators, &vset, 1, 3));
     assert_eq!(
         verify_timeout_cert(&CHAIN, &equal, &vset),
         Err(AggError::Malformed("groups not strictly sorted"))
@@ -445,5 +487,317 @@ fn timeout_cert_with_more_groups_than_members_is_rejected_up_front() {
     assert_eq!(
         verify_timeout_cert(&CHAIN, &many, &vset),
         Err(AggError::Malformed("group count"))
+    );
+}
+
+// ---- tips, no-tip certificates, NECs and rank-max timeout certificates ----
+
+fn block_on(author: &TestValidator, round: u64, parent_qc: QuorumCert) -> azbft_types::Block {
+    azbft_types::Block {
+        header_version: azbft_types::BLOCK_HEADER_VERSION_V2,
+        height: 2,
+        timestamp_ms: 20,
+        epoch: 1,
+        round: Round(round),
+        parent_qc,
+        payload_hash: Hash([round as u8; 32]),
+        author: author.node_id(),
+        reconfig: None,
+    }
+}
+
+fn tip_of(author: &TestValidator, block: azbft_types::Block, fresh: Option<FreshCert>) -> Tip {
+    let author_sig = author.secp.sign(
+        Domain::Tip,
+        &tip_signing_bytes(&CHAIN, block.epoch, &block.id()),
+    );
+    Tip {
+        block,
+        author_sig,
+        fresh: fresh.map(Box::new),
+    }
+}
+
+fn tip_info(round: u64, q: u64, t: u64) -> TimeoutInfo {
+    TimeoutInfo {
+        epoch: 1,
+        round: Round(round),
+        high_qc_round: Round(q),
+        high_tip_round: Round(t),
+    }
+}
+
+fn nec(validators: &[TestValidator], vset: &ValidatorSet, round: u64, q: u64) -> NoEndorsementCert {
+    let msg = azbft_types::NoEndorsement {
+        epoch: 1,
+        round: Round(round),
+        tip_qc_round: Round(q),
+    };
+    let digest = no_endorsement_digest(&CHAIN, &msg);
+    let sigs: Vec<_> = validators
+        .iter()
+        .take(3)
+        .map(|v| (v.node_id(), v.sign_bls(Domain::NoEndorsement, &digest.0)))
+        .collect();
+    NoEndorsementCert {
+        msg,
+        agg: aggregate(vset, &sigs).unwrap(),
+    }
+}
+
+#[test]
+fn a_consecutive_tip_verifies_and_needs_no_fresh_certificate() {
+    let (validators, vset) = setup(4);
+    let parent = qc(&validators, &vset, 1, 3);
+    let tip = tip_of(
+        &validators[1],
+        block_on(&validators[1], 4, parent.clone()),
+        None,
+    );
+    assert_eq!(verify_tip(&CHAIN, &tip, &vset), Ok(()));
+    assert_eq!(
+        tip.rank(),
+        Rank::Tip {
+            round: Round(4),
+            qc_round: Round(3)
+        }
+    );
+
+    // Signed by someone other than the author.
+    let mut forged = tip.clone();
+    forged.author_sig = validators[2]
+        .secp
+        .sign(Domain::Tip, &tip_signing_bytes(&CHAIN, 1, &tip.block.id()));
+    assert_eq!(verify_tip(&CHAIN, &forged, &vset), Err(AggError::BadSig));
+    // Signed for another chain.
+    let mut other_chain = tip.clone();
+    other_chain.author_sig = validators[1].secp.sign(
+        Domain::Tip,
+        &tip_signing_bytes(&Hash([0xc8; 32]), 1, &tip.block.id()),
+    );
+    assert_eq!(
+        verify_tip(&CHAIN, &other_chain, &vset),
+        Err(AggError::BadSig)
+    );
+    // A consecutive tip carrying a fresh certificate is malformed.
+    let mut extra = tip.clone();
+    extra.fresh = Some(Box::new(FreshCert::Nec(nec(&validators, &vset, 4, 3))));
+    assert_eq!(
+        verify_tip(&CHAIN, &extra, &vset),
+        Err(AggError::Malformed("tip round justification"))
+    );
+    // A non-member author.
+    let outsider = TestValidator::from_seed(9_999);
+    let stranger = tip_of(&outsider, block_on(&outsider, 4, parent.clone()), None);
+    assert!(verify_tip(&CHAIN, &stranger, &vset).is_err());
+    // A parent QC that does not verify.
+    let mut bad_parent = parent.clone();
+    bad_parent.agg.agg_sig[7] ^= 1;
+    let bad = tip_of(
+        &validators[1],
+        block_on(&validators[1], 4, bad_parent),
+        None,
+    );
+    assert_eq!(verify_tip(&CHAIN, &bad, &vset), Err(AggError::BadSig));
+    // A round not above the parent QC.
+    let low = tip_of(&validators[1], block_on(&validators[1], 3, parent), None);
+    assert!(verify_tip(&CHAIN, &low, &vset).is_err());
+}
+
+#[test]
+fn a_non_consecutive_tip_needs_its_justifying_certificate() {
+    let (validators, vset) = setup(4);
+    let parent = qc(&validators, &vset, 1, 3);
+    let block = block_on(&validators[1], 6, parent.clone());
+    // No certificate at all.
+    let bare = tip_of(&validators[1], block.clone(), None);
+    assert_eq!(
+        verify_tip(&CHAIN, &bare, &vset),
+        Err(AggError::Malformed("tip round justification"))
+    );
+    // A no-tip certificate: a TC for round 5 whose highest rank is QC3.
+    let entries: Vec<_> = validators
+        .iter()
+        .take(3)
+        .map(|v| timeout(v, &tip_info(5, 3, 0)))
+        .collect();
+    let tc5 = aggregate_timeout_cert(&vset, 1, Round(5), &entries, HighExtend::Qc(parent.clone()))
+        .unwrap();
+    let no_tip = tc5.to_no_tip().unwrap();
+    let justified = tip_of(
+        &validators[1],
+        block.clone(),
+        Some(FreshCert::NoTip(no_tip.clone())),
+    );
+    assert_eq!(verify_tip(&CHAIN, &justified, &vset), Ok(()));
+    // A no-tip certificate for the wrong round.
+    let mut wrong_round = no_tip.clone();
+    wrong_round.round = Round(4);
+    let tip = tip_of(
+        &validators[1],
+        block.clone(),
+        Some(FreshCert::NoTip(wrong_round)),
+    );
+    assert!(verify_tip(&CHAIN, &tip, &vset).is_err());
+    // A no-tip certificate whose highest reported rank is a tip.
+    let entries = vec![
+        timeout(&validators[0], &tip_info(5, 3, 0)),
+        timeout(&validators[2], &tip_info(5, 3, 0)),
+        timeout(&validators[3], &tip_info(5, 2, 4)),
+    ];
+    let (groups, agg_sig) = aggregate_timeout_groups(&vset, 1, Round(5), &entries).unwrap();
+    let tipped = NoTipCert {
+        epoch: 1,
+        round: Round(5),
+        groups,
+        agg_sig,
+        high_qc: parent.clone(),
+    };
+    let tip = tip_of(
+        &validators[1],
+        block.clone(),
+        Some(FreshCert::NoTip(tipped)),
+    );
+    assert_eq!(
+        verify_tip(&CHAIN, &tip, &vset),
+        Err(AggError::Malformed("highest reported rank is not the QC"))
+    );
+    // An NEC for (round 6, tip QC round 3).
+    let good = tip_of(
+        &validators[1],
+        block.clone(),
+        Some(FreshCert::Nec(nec(&validators, &vset, 6, 3))),
+    );
+    assert_eq!(verify_tip(&CHAIN, &good, &vset), Ok(()));
+    // An NEC with the wrong tip QC round, or for another round.
+    for (round, q) in [(6, 2), (5, 3)] {
+        let tip = tip_of(
+            &validators[1],
+            block.clone(),
+            Some(FreshCert::Nec(nec(&validators, &vset, round, q))),
+        );
+        assert_eq!(
+            verify_tip(&CHAIN, &tip, &vset),
+            Err(AggError::Malformed("NEC does not justify the tip"))
+        );
+    }
+    // An NEC signed by too few validators.
+    let mut short = nec(&validators, &vset, 6, 3);
+    let digest = no_endorsement_digest(&CHAIN, &short.msg);
+    short.agg = aggregate(
+        &vset,
+        &validators
+            .iter()
+            .take(2)
+            .map(|v| (v.node_id(), v.sign_bls(Domain::NoEndorsement, &digest.0)))
+            .collect::<Vec<_>>(),
+    )
+    .unwrap();
+    let tip = tip_of(&validators[1], block, Some(FreshCert::Nec(short)));
+    assert!(matches!(
+        verify_tip(&CHAIN, &tip, &vset),
+        Err(AggError::BelowQuorum { .. })
+    ));
+}
+
+#[test]
+fn a_no_endorsement_signature_does_not_verify_as_a_timeout_or_vote() {
+    let (validators, vset) = setup(4);
+    let cert = nec(&validators, &vset, 6, 3);
+    assert_eq!(verify_no_endorsement_cert(&CHAIN, &cert, &vset), Ok(()));
+    let digest = no_endorsement_digest(&CHAIN, &cert.msg);
+    assert!(verify_agg(&cert.agg, &digest, Domain::Vote, &vset).is_err());
+    assert!(verify_agg(&cert.agg, &digest, Domain::Timeout, &vset).is_err());
+    assert!(verify_no_endorsement_cert(&Hash([0xc8; 32]), &cert, &vset).is_err());
+}
+
+/// A TC whose signers report a tip above every QC must carry that tip as its
+/// high extension; a QC or a lower tip in its place is rejected.
+#[test]
+fn a_timeout_cert_carries_its_highest_ranked_tip() {
+    let (validators, vset) = setup(4);
+    let qc3 = qc(&validators, &vset, 1, 3);
+    let qc4 = qc(&validators, &vset, 1, 4);
+    let tip5 = tip_of(
+        &validators[1],
+        block_on(&validators[1], 4, qc3.clone()),
+        None,
+    );
+    // tip5 is round 4 on QC3: rank Tip{4,3}. Another reports QC4 (rank Qc4,
+    // which wins the tie with tip round 4), another Tip{4,3}.
+    let entries = vec![
+        timeout(&validators[0], &tip_info(6, 3, 4)),
+        timeout(&validators[2], &tip_info(6, 3, 4)),
+        timeout(&validators[3], &tip_info(6, 4, 0)),
+    ];
+    // The QC4 report outranks the tip: the TC's extension is QC4.
+    assert!(aggregate_timeout_cert(
+        &vset,
+        1,
+        Round(6),
+        &entries,
+        HighExtend::Tip(Box::new(tip5.clone()))
+    )
+    .is_none());
+    let tc =
+        aggregate_timeout_cert(&vset, 1, Round(6), &entries, HighExtend::Qc(qc4.clone())).unwrap();
+    assert_eq!(tc.max_rank(), Some(Rank::Qc(Round(4))));
+    assert_eq!(verify_timeout_cert(&CHAIN, &tc, &vset), Ok(()));
+
+    // Without the QC4 report, the tip is the highest.
+    let higher_tip = tip_of(
+        &validators[1],
+        block_on(&validators[1], 5, qc4.clone()),
+        None,
+    );
+    let entries = vec![
+        timeout(&validators[0], &tip_info(6, 3, 4)),
+        timeout(&validators[2], &tip_info(6, 4, 5)),
+        timeout(&validators[3], &tip_info(6, 4, 0)),
+    ];
+    let tc = aggregate_timeout_cert(
+        &vset,
+        1,
+        Round(6),
+        &entries,
+        HighExtend::Tip(Box::new(higher_tip.clone())),
+    )
+    .unwrap();
+    assert_eq!(
+        tc.max_rank(),
+        Some(Rank::Tip {
+            round: Round(5),
+            qc_round: Round(4)
+        })
+    );
+    assert_eq!(verify_timeout_cert(&CHAIN, &tc, &vset), Ok(()));
+    assert_eq!(tc.high_qc(), &qc4);
+
+    // Relabelling it with the QC, or a lower tip, does not verify.
+    let mut as_qc = tc.clone();
+    as_qc.high_extend = HighExtend::Qc(qc4);
+    assert_eq!(
+        verify_timeout_cert(&CHAIN, &as_qc, &vset),
+        Err(AggError::Malformed(
+            "high extension is not the highest reported"
+        ))
+    );
+    let mut lower = tc.clone();
+    lower.high_extend = HighExtend::Tip(Box::new(tip5));
+    assert!(verify_timeout_cert(&CHAIN, &lower, &vset).is_err());
+    // A tip of the right rank whose author signature is forged.
+    let mut forged = tc.clone();
+    if let HighExtend::Tip(tip) = &mut forged.high_extend {
+        tip.author_sig[3] ^= 1;
+    }
+    assert!(verify_timeout_cert(&CHAIN, &forged, &vset).is_err());
+    // A tip of another epoch.
+    let mut other_epoch = tc;
+    if let HighExtend::Tip(tip) = &mut other_epoch.high_extend {
+        tip.block.epoch = 2;
+    }
+    assert_eq!(
+        verify_timeout_cert(&CHAIN, &other_epoch, &vset),
+        Err(AggError::Malformed("tip epoch"))
     );
 }

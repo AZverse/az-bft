@@ -19,11 +19,13 @@ pub use apphash::{
     AppHashVote, AppHashVoteV1, APP_HASH_CERT_RESPONSE_LIMIT,
 };
 pub use block::{
-    minimum_live_timestamp_ms, validate_block_header_v2, Block, BlockHeaderV2Error, ChainAnchorV2,
-    BLOCK_HEADER_VERSION_V2, MAX_BLOCK_TIME_STEP_MS, MAX_FUTURE_DRIFT_MS, MAX_PAST_DRIFT_MS,
+    minimum_live_timestamp_ms, validate_block_header_v2, validate_reproposed_block_header_v2,
+    Block, BlockHeaderV2Error, ChainAnchorV2, BLOCK_HEADER_VERSION_V2, MAX_BLOCK_TIME_STEP_MS,
+    MAX_FUTURE_DRIFT_MS, MAX_PAST_DRIFT_MS,
 };
 pub use cert::{
-    BlsAgg, QuorumCert, SignerBitmap, TcGroup, TimeoutCert, TimeoutInfo, BLS_SIGNATURE_BYTES,
+    max_group_rank, BlsAgg, FreshCert, HighExtend, NoEndorsement, NoEndorsementCert, NoTipCert,
+    QuorumCert, Rank, SignerBitmap, TcGroup, TimeoutCert, TimeoutInfo, Tip, BLS_SIGNATURE_BYTES,
 };
 pub use checkpoint::Checkpoint;
 pub use consensus_message::{ConsensusMessage, Signed};
@@ -35,4 +37,7 @@ pub use reconfig::{
     reconfig_signing_bytes_jail, CommitCert, EpochChangeCert, JailRecord, OperatorSet, Reconfig,
 };
 pub use validator::*;
-pub use vote::{proposal_signing_bytes, timeout_digest, vote_digest, Proposal, Timeout, Vote};
+pub use vote::{
+    no_endorsement_digest, proposal_signing_bytes, round_recovery_signing_bytes, timeout_digest,
+    tip_signing_bytes, vote_digest, NoEndorsementVote, Proposal, RoundRecovery, Timeout, Vote,
+};

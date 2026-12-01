@@ -15,6 +15,7 @@ mod world;
 pub use adversary::DevnetFault;
 pub use conformance::{build_fixture_set, fixture_chain, FixtureArtifact, FixtureError};
 pub use transcript::{DevnetTranscript, FinalizedRecord, TRANSCRIPT_VERSION};
+pub use world::DevnetReport;
 
 /// Canonical mock payload for a logical consensus round.
 /// The genesis hash of the deterministic devnet with `seed`, bound into every
@@ -82,4 +83,13 @@ pub fn run_devnet_with_schedule(
     schedule: azbft_types::LeaderSchedule,
 ) -> Result<DevnetTranscript, DevnetError> {
     world::World::new(config, fault, schedule)?.run()
+}
+
+/// A devnet run under `fault`, with what the adversarial scenarios measure.
+pub fn run_devnet_report(
+    config: DevnetConfig,
+    fault: DevnetFault,
+    schedule: azbft_types::LeaderSchedule,
+) -> Result<DevnetReport, DevnetError> {
+    world::World::new(config, fault, schedule)?.run_report()
 }

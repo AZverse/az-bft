@@ -123,6 +123,7 @@ name = "azbft-safety"
 version = "0.1.0-alpha"
 dependencies = [
  "azbft-types",
+ "borsh",
  "proptest",
 ]
 

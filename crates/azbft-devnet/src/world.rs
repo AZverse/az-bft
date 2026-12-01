@@ -5,10 +5,15 @@ use crate::invariant::agreement;
 use crate::net::Network;
 use crate::transcript::{DevnetTranscript, TRANSCRIPT_VERSION};
 use crate::{DevnetConfig, DevnetError};
+use azbft_core::Signer;
 use azbft_core::{Command, ConsensusCore, Event};
 use azbft_crypto::bls::BlsSecretKey;
+use azbft_crypto::domain::Domain;
 use azbft_crypto::keypair::Keypair;
-use azbft_types::{ConsensusMessage, LeaderSchedule, Member, NodeId, Round, ValidatorSet};
+use azbft_types::{
+    no_endorsement_digest, ConsensusMessage, FreshCert, Hash, LeaderSchedule, Member,
+    NoEndorsement, NoEndorsementVote, NodeId, Round, Signed, ValidatorSet,
+};
 use rand_chacha::ChaCha8Rng;
 use rand_core::SeedableRng;
 use std::collections::{BTreeMap, BTreeSet};
@@ -26,6 +31,37 @@ pub(crate) struct World {
     view_changes: u64,
     processed_events: u64,
     step_cap: u64,
+    fault: DevnetFault,
+    seeds: Vec<u64>,
+    stats: RunStats,
+}
+
+/// What the adversarial runs measure.
+#[derive(Default)]
+struct RunStats {
+    /// Fresh blocks proposed by correct validators, with their round.
+    correct_fresh: BTreeMap<Hash, Round>,
+    /// Correct validators that voted each block in the block's own round.
+    correct_votes: BTreeMap<Hash, BTreeSet<usize>>,
+    reproposals: BTreeSet<(Round, Hash)>,
+    nec_proposals: BTreeSet<(Round, Hash)>,
+    round_recoveries: BTreeSet<Round>,
+}
+
+/// The outcome of a devnet run under a fault.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DevnetReport {
+    pub transcript: DevnetTranscript,
+    /// Distinct re-proposals broadcast.
+    pub reproposals: u64,
+    /// Distinct fresh proposals justified by a no-endorsement certificate.
+    pub nec_proposals: u64,
+    /// Rounds in which a leader asked for no-endorsements.
+    pub round_recoveries: u64,
+    /// Blocks proposed by a correct leader and voted in their own round by
+    /// more than a third of the validators that are correct, below the last
+    /// finalized round, yet not finalized.
+    pub dropped_voted_blocks: Vec<(Round, Hash)>,
 }
 
 impl World {
@@ -71,6 +107,11 @@ impl World {
             .collect::<BTreeMap<_, _>>();
 
         let unavailable = unavailable_indices(&fault, &validator_set, &index_by_id)?;
+        for index in fault.faulty() {
+            if index >= config.validators {
+                return Err(DevnetError::InvalidValidatorIndex(index));
+            }
+        }
         let available_stake = validator_set
             .members()
             .iter()
@@ -88,7 +129,8 @@ impl World {
 
         let operator_key = Keypair::from_seed(config.seed.rotate_left(17) ^ 0xA2BF_7001);
         let operator_public_key = operator_key.pubkey_bytes();
-        let mut nodes = seeds
+        let nodes_seeds = seeds.clone();
+        let mut nodes = nodes_seeds
             .iter()
             .copied()
             .enumerate()
@@ -106,7 +148,7 @@ impl World {
             })
             .collect::<Vec<_>>();
 
-        let step_cap = config.blocks.saturating_mul(400).max(2_000);
+        let step_cap = config.blocks.saturating_mul(1_000).max(4_000);
         let mut world = Self {
             queue: EventQueue::new(),
             nodes: Vec::new(),
@@ -118,6 +160,9 @@ impl World {
             processed_events: 0,
             step_cap,
             config,
+            fault,
+            seeds,
+            stats: RunStats::default(),
         };
 
         let startup = nodes
@@ -134,7 +179,11 @@ impl World {
         Ok(world)
     }
 
-    pub(crate) fn run(mut self) -> Result<DevnetTranscript, DevnetError> {
+    pub(crate) fn run(self) -> Result<DevnetTranscript, DevnetError> {
+        self.run_report().map(|report| report.transcript)
+    }
+
+    pub(crate) fn run_report(mut self) -> Result<DevnetReport, DevnetError> {
         while self.processed_events < self.step_cap {
             let Some((index, event)) = self.queue.pop() else {
                 break;
@@ -147,6 +196,9 @@ impl World {
                 self.view_changes += 1;
             }
             let now = self.queue.now();
+            if let Event::RoundRecovery(request) = &event {
+                self.endorse_anything(index, &request.inner, now);
+            }
             let commands = self.nodes[index].core.handle(event, now);
             self.apply_commands(index, commands, now);
             self.processed_events += 1;
@@ -157,7 +209,7 @@ impl World {
                 .filter(|node| !node.unavailable)
                 .all(|node| node.finalized.len() as u64 >= self.config.blocks)
             {
-                return self.into_transcript();
+                return self.into_report();
             }
         }
 
@@ -173,6 +225,91 @@ impl World {
             finalized,
             processed_events: self.processed_events,
         })
+    }
+
+    fn into_report(self) -> Result<DevnetReport, DevnetError> {
+        if !agreement(&self.nodes) {
+            return Err(DevnetError::AgreementViolation);
+        }
+        let faulty = self.fault.faulty();
+        let correct = self.nodes.len() - faulty.len();
+        // More than a third of all validators, counted among correct ones only.
+        let protected = self.nodes.len() / 3 + 1;
+        debug_assert!(correct >= protected);
+        let longest = self
+            .nodes
+            .iter()
+            .filter(|node| !node.unavailable)
+            .max_by_key(|node| node.finalized.len())
+            .expect("validated devnet has an available quorum");
+        let finalized: BTreeSet<Hash> = longest.finalized.iter().map(|r| r.block.id()).collect();
+        let last_round = longest
+            .finalized
+            .last()
+            .map_or(Round(0), |record| record.block.round);
+        let dropped_voted_blocks = self
+            .stats
+            .correct_fresh
+            .iter()
+            .filter(|(id, round)| {
+                **round < last_round
+                    && self.stats.correct_votes.get(*id).map_or(0, BTreeSet::len) >= protected
+                    && !finalized.contains(*id)
+            })
+            .map(|(id, round)| (*round, *id))
+            .collect();
+        let reproposals = self.stats.reproposals.len() as u64;
+        let nec_proposals = self.stats.nec_proposals.len() as u64;
+        let round_recoveries = self.stats.round_recoveries.len() as u64;
+        let transcript = self.into_transcript()?;
+        Ok(DevnetReport {
+            transcript,
+            reproposals,
+            nec_proposals,
+            round_recoveries,
+            dropped_voted_blocks,
+        })
+    }
+
+    /// A validator configured to endorse anything answers a round-recovery
+    /// request with a no-endorsement, whatever it voted.
+    fn endorse_anything(&mut self, index: usize, request: &azbft_types::RoundRecovery, now: u64) {
+        let DevnetFault::PartitionedProposals {
+            endorse_anything, ..
+        } = &self.fault
+        else {
+            return;
+        };
+        if !endorse_anything.contains(&index) {
+            return;
+        }
+        let Some(tip) = request.tc.high_tip() else {
+            return;
+        };
+        let Some(leader) = self.nodes[index]
+            .core
+            .leader_after_parent(request.round, &tip.block.parent_qc)
+        else {
+            return;
+        };
+        let msg = NoEndorsement {
+            epoch: request.epoch,
+            round: request.round,
+            tip_qc_round: tip.block.parent_qc.round,
+        };
+        let signer = DeterministicSigner::from_seed(self.seeds[index]);
+        let sig = signer.sign_bls(
+            Domain::NoEndorsement,
+            &no_endorsement_digest(&crate::devnet_chain(self.config.seed), &msg).0,
+        );
+        let message = ConsensusMessage::NoEndorsement(Signed {
+            inner: NoEndorsementVote {
+                msg,
+                sender: signer.node_id(),
+            },
+            sig,
+        });
+        self.send(index, leader, message, now);
     }
 
     fn into_transcript(self) -> Result<DevnetTranscript, DevnetError> {
@@ -203,7 +340,49 @@ impl World {
     }
 
     fn apply_commands(&mut self, source: usize, commands: Vec<Command>, now: u64) {
+        let faulty = self.fault.faulty();
+        let withholding = matches!(self.fault, DevnetFault::WithholdCertificates(_));
+        // Votes with a copy addressed to a certificate-withholding validator.
+        let mut withheld_votes = BTreeSet::new();
+        if withholding {
+            for command in &commands {
+                if let Command::Send(target, ConsensusMessage::Vote(vote)) = command {
+                    if self
+                        .index_by_id
+                        .get(target)
+                        .is_some_and(|index| faulty.contains(index))
+                    {
+                        withheld_votes.insert((vote.inner.block_id, vote.inner.round));
+                    }
+                }
+            }
+        }
+        for command in &commands {
+            self.observe(source, command, &faulty);
+        }
         for command in commands {
+            // Only its own votes, timers and local commits leave a withholding
+            // validator.
+            if withholding
+                && faulty.contains(&source)
+                && !matches!(
+                    command,
+                    Command::Send(_, ConsensusMessage::Vote(_))
+                        | Command::SetTimer(..)
+                        | Command::Commit(_)
+                )
+            {
+                continue;
+            }
+            if let Command::Send(target, ConsensusMessage::Vote(vote)) = &command {
+                let to_faulty = self
+                    .index_by_id
+                    .get(target)
+                    .is_some_and(|index| faulty.contains(index));
+                if !to_faulty && withheld_votes.contains(&(vote.inner.block_id, vote.inner.round)) {
+                    continue;
+                }
+            }
             match command {
                 Command::Broadcast(message) => self.broadcast(source, message, now),
                 Command::Send(target, message) => self.send(source, target, message, now),
@@ -232,10 +411,57 @@ impl World {
         }
     }
 
+    /// Record what the adversarial runs measure.
+    fn observe(&mut self, source: usize, command: &Command, faulty: &[usize]) {
+        let correct = !faulty.contains(&source);
+        match command {
+            Command::Broadcast(ConsensusMessage::Proposal(p)) => {
+                let block = p.inner.block();
+                if p.inner.is_reproposal() {
+                    self.stats.reproposals.insert((p.inner.round, block.id()));
+                } else {
+                    if correct {
+                        self.stats.correct_fresh.insert(block.id(), block.round);
+                    }
+                    if matches!(p.inner.tip.fresh.as_deref(), Some(FreshCert::Nec(_))) {
+                        self.stats.nec_proposals.insert((p.inner.round, block.id()));
+                    }
+                }
+            }
+            Command::Broadcast(ConsensusMessage::RoundRecovery(r)) => {
+                self.stats.round_recoveries.insert(r.inner.round);
+            }
+            Command::Send(_, ConsensusMessage::Vote(v)) if correct => {
+                if self.stats.correct_fresh.get(&v.inner.block_id) == Some(&v.inner.round) {
+                    self.stats
+                        .correct_votes
+                        .entry(v.inner.block_id)
+                        .or_default()
+                        .insert(source);
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn broadcast(&mut self, source: usize, message: ConsensusMessage, now: u64) {
+        let partitioned = match (&self.fault, &message) {
+            (
+                DevnetFault::PartitionedProposals { every, holders, .. },
+                ConsensusMessage::Proposal(p),
+            ) if !p.inner.is_reproposal() && *every > 0 && p.inner.round.0 % every == 0 => {
+                Some(holders.clone())
+            }
+            _ => None,
+        };
         for target in 0..self.nodes.len() {
             if self.nodes[target].unavailable {
                 continue;
+            }
+            if let Some(holders) = &partitioned {
+                if target != source && !holders.contains(&target) {
+                    continue;
+                }
             }
             let delay = self.network.delay(source, target, &mut self.rng);
             self.queue.schedule(
@@ -280,6 +506,9 @@ fn unavailable_indices(
             vec![index_by_id[&leader]]
         }
         DevnetFault::UnavailableValidators(indices) => indices.clone(),
+        DevnetFault::WithholdCertificates(_) | DevnetFault::PartitionedProposals { .. } => {
+            Vec::new()
+        }
     };
 
     let mut result = BTreeSet::new();

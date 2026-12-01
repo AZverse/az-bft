@@ -14,7 +14,8 @@ reproducible consensus demonstrations.
 - Proposal, vote, timeout, QC, TC, commit, evidence, reconfiguration, and
   checkpoint data structures.
 - Deterministic safety, pacemaker, commit, recovery, and reconfiguration state
-  transitions.
+  transitions, with tail-fork resistance (tips, re-proposals and
+  no-endorsement certificates).
 - secp256k1 identity-key signatures for proposals.
 - BLS12-381 vote-key signatures for votes and timeouts, and BLS aggregate
   certificates (QCs, TCs, application-hash certificates) over signer bitmaps,

@@ -1,8 +1,8 @@
 use crate::command::ProposalBuildContext;
 use azbft_types::{
     evidence::EquivocationProof,
-    vote::{Proposal, Timeout, Vote},
-    Block, JailRecord, NodeId, QuorumCert, Round, Signed, ValidatorSet,
+    vote::{NoEndorsementVote, Proposal, RoundRecovery, Timeout, Vote},
+    Block, Hash, JailRecord, NodeId, QuorumCert, Round, Signed, ValidatorSet,
 };
 
 pub type Duration = u64;
@@ -17,6 +17,11 @@ pub enum Event {
     Proposal(Signed<Proposal>),
     Vote(Signed<Vote>),
     RemoteTimeout(Signed<Timeout>),
+    /// A leader's request for no-endorsements of the tip its timeout
+    /// certificate names.
+    RoundRecovery(Signed<RoundRecovery>),
+    /// A validator's no-endorsement, for the leader collecting them.
+    NoEndorsement(Signed<NoEndorsementVote>),
     LocalTimeout(Round),
     PayloadReady {
         context: ProposalBuildContext,
@@ -41,4 +46,12 @@ pub enum Event {
         blocks: Vec<Block>,
         commit_qc: QuorumCert,
     },
+    /// The host added blocks to the tree outside the event path (for example
+    /// with [`ConsensusCore::import_live_ancestors`](crate::ConsensusCore::import_live_ancestors)).
+    /// A leader waiting for the parent of the tip it must re-propose
+    /// re-evaluates its proposal.
+    AncestorsImported,
+    /// The host now holds the payload of this block (for example fetched for a
+    /// tip it must re-propose). A leader waiting for it re-evaluates.
+    PayloadAvailable(Hash),
 }

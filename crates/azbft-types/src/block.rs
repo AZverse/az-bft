@@ -163,6 +163,29 @@ pub fn validate_block_header_v2(
     Ok(())
 }
 
+/// Header validation for a block re-proposed in a later round.
+///
+/// A re-proposal carries the block unchanged, so its timestamp is the one its
+/// author chose, possibly long before the re-proposal after several backed-off
+/// rounds. It is held to every check of [`validate_block_header_v2`] against
+/// its parent (version, height, monotonic timestamp, the step bound) and to the
+/// future-drift bound against the voter's clock, but not to the past-drift
+/// bound, which applies only to a block proposed in the current round.
+pub fn validate_reproposed_block_header_v2(
+    block: &Block,
+    parent: ChainAnchorV2,
+    local_wall_clock_ms: u64,
+) -> Result<(), BlockHeaderV2Error> {
+    validate_block_header_v2(block, parent, None)?;
+    if block.timestamp_ms > local_wall_clock_ms.saturating_add(MAX_FUTURE_DRIFT_MS) {
+        return Err(BlockHeaderV2Error::FutureTimestamp {
+            timestamp_ms: block.timestamp_ms,
+            local_wall_clock_ms,
+        });
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -188,5 +211,50 @@ mod tests {
         let mut b2 = b1.clone();
         b2.round = Round(2);
         assert_ne!(b1.id(), b2.id());
+    }
+
+    #[test]
+    fn a_reproposed_header_has_no_past_drift_bound() {
+        let parent = ChainAnchorV2 {
+            height: 4,
+            timestamp_ms: 1_000,
+        };
+        let block = Block {
+            header_version: BLOCK_HEADER_VERSION_V2,
+            height: 5,
+            timestamp_ms: 10_000,
+            epoch: 0,
+            round: Round(3),
+            parent_qc: QuorumCert::genesis(),
+            payload_hash: Hash::default(),
+            author: NodeId::default(),
+            reconfig: None,
+        };
+        let late = 10_000 + MAX_PAST_DRIFT_MS + 60_000;
+        assert!(matches!(
+            validate_block_header_v2(&block, parent, Some(late)),
+            Err(BlockHeaderV2Error::PastTimestamp { .. })
+        ));
+        assert_eq!(
+            validate_reproposed_block_header_v2(&block, parent, late),
+            Ok(())
+        );
+        // The other bounds still hold.
+        assert!(matches!(
+            validate_reproposed_block_header_v2(&block, parent, 4_000),
+            Err(BlockHeaderV2Error::FutureTimestamp { .. })
+        ));
+        let mut stale_parent = block.clone();
+        stale_parent.timestamp_ms = 1_000;
+        assert!(matches!(
+            validate_reproposed_block_header_v2(&stale_parent, parent, late),
+            Err(BlockHeaderV2Error::TimestampNotMonotonic { .. })
+        ));
+        let mut wrong_height = block.clone();
+        wrong_height.height = 6;
+        assert!(matches!(
+            validate_reproposed_block_header_v2(&wrong_height, parent, late),
+            Err(BlockHeaderV2Error::HeightMismatch { .. })
+        ));
     }
 }

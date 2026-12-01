@@ -7,42 +7,47 @@ Before any dependent outbound effect, the Host durably persists:
 ```text
 SafetySnapshot {
     epoch,
-    last_voted_round,
-    preferred_round,
-    lock_qc,      // the verified QC at preferred_round (genesis while 0)
-    lock_block,   // the block lock_qc certifies, when held
+    last_voted_round,     // votes, timeouts, tip votes
+    last_proposed_round,  // proposals and re-proposals
+    no_endorse,           // the last no-endorsement sent: (round, tip id)
+    high_qc,              // the highest verified QC (genesis at the start)
+    high_qc_block,        // the block high_qc certifies, when held
+    high_tip,             // the tip last voted for, while above high_qc
 }
 ```
 
-After restart, the core restores these monotonic watermarks only when the
-snapshot epoch matches the initialized epoch. This prevents double voting and
-lock regression across crashes. The Host MUST use an atomic replacement and
-force-to-durable-storage procedure appropriate to its platform.
+The core emits `Persist` whenever any of these change, before the vote,
+timeout, no-endorsement or proposal that depends on them. After restart, the
+core restores the watermarks only when the snapshot epoch matches the
+initialized epoch. They prevent a second vote, proposal or no-endorsement in a
+round across crashes. The Host MUST use an atomic replacement and
+force-to-durable-storage procedure appropriate to its platform. The record is
+bounded by the size of a tip and a block, each of which may carry a
+reconfiguration: a Host MUST provide room for both (with a validator set of
+100 members, under 64 KiB). It may drop `high_qc_block`, which only spares a
+fetch, but never `high_tip`.
 
-The lock certificate and its block are restored with `restore_lock`, after the
-durable tip. The certificate is what keeps every validator that voted the
-child of a finalized block reporting at least that block's round after a
-restart. The restored QC must be at the restored lock round and verify; it
-becomes `high_qc` when higher and moves the round past it. A durable tip whose
-commit QC is at or above the lock round supplies the certificate instead. The
-Host MUST stop when the certificate cannot be restored: until the core holds a
-certificate at its lock round it emits no vote, timeout or proposal and no
-safety snapshot. Its block is taken
-from the snapshot or from the restored tree, and is installed when its parent
-is known.
+The high QC and high tip are restored with `restore_safety_certificates`,
+after the durable tip and the uncommitted blocks. They are what keeps every
+validator that voted the certified child of a finalized block reporting at
+least that child's rank in its timeouts after a restart, which the safety
+argument requires. The restored QC must verify and becomes `high_qc` when at
+least as high; the round moves past it. The tip must verify; it is kept while
+above the high QC. A durable tip whose commit QC reaches the snapshot's rank
+supplies the certificate instead. The Host MUST stop when the certificates
+cannot be restored: until the core holds certificates of at least the
+snapshot's rank it emits no vote, timeout, proposal, no-endorsement or safety
+snapshot.
 
 A Host SHOULD durably keep every block it votes for, with its uncommitted
 ancestors and their bodies, before the vote leaves, until the block is
 finalized, and hand those blocks back with `restore_uncommitted_block` (parents
-first) between `restore_committed_tip` and `restore_lock`. Otherwise, when the
-lock certifies a block more than one block above the durable tip and every
-validator restarts, no validator holds the blocks needed to extend the lock.
-Every certified block has at least `f + 1` honest voters, so with this rule at
-least that many validators restore it and serve it to the others.
-
-The rest of the block tree is reconstructed from finalized storage, a verified
-commit certificate and block synchronization. A durable tip restore MUST verify its linked commit
-certificate before mutating the core.
+first) between `restore_committed_tip` and `restore_safety_certificates`.
+Otherwise, when every validator restarts, no validator may hold the blocks
+needed to extend the high QC or to re-propose a tip. Every certified block,
+and every tip that `f + 1` correct validators voted, is then restored by at
+least `f + 1` correct validators, which serve it to the others. Restored blocks
+count as blocks whose payload the Host holds.
 
 ## Synchronization
 
@@ -85,8 +90,11 @@ A temporary jail reconfiguration records the offender and earliest return
 epoch. A return is accepted only through operator authorization, after the
 minimum epoch, and for a validator already recorded as jailed.
 
-A reconfiguration block changes lifecycle only after certification. Its direct
-child supplies the adjacent two-chain commit. The Host then verifies and applies
+A reconfiguration block changes lifecycle only after certification. A fresh
+child in the round after its certifying round supplies the adjacent two-chain
+commit; the reconfiguration block itself may have been re-proposed and
+certified above its own round. A block of an earlier epoch is never
+re-proposed in a later one. The Host then verifies and applies
 the epoch-change certificate and initializes the new epoch with its validator
 set and reset round state while retaining required durable history.
 

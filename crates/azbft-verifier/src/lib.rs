@@ -48,7 +48,8 @@ pub fn decode_transcript(bytes: &[u8]) -> Result<DevnetTranscript, VerifyError> 
     borsh::from_slice(bytes).map_err(|error| VerifyError::Decode(error.to_string()))
 }
 
-/// Verify one strict adjacent-round two-chain commit.
+/// Verify one two-chain commit: QCs in consecutive rounds, the later one
+/// certifying `child` in its own round.
 pub fn verify_commit(
     chain: &Hash,
     block: &Block,
@@ -57,7 +58,8 @@ pub fn verify_commit(
     validator_set: &ValidatorSet,
 ) -> Result<(), VerifyError> {
     verify_linked_commit(chain, block, child, commit_qc, validator_set)?;
-    if child.round.0 != block.round.0.saturating_add(1) {
+    if commit_qc.round != child.round || child.round.0 != child.parent_qc.round.0.saturating_add(1)
+    {
         return Err(VerifyError::InvalidCommitProof { index: 0 });
     }
     Ok(())
@@ -97,14 +99,14 @@ pub fn verify_transcript(
                 || record.block.timestamp_ms <= parent.block.timestamp_ms
                 || record.block.epoch != parent.block.epoch
                 || record.block.parent_qc.block_id != parent.block.id()
-                || record.block.parent_qc.round != parent.block.round
+                || record.block.parent_qc.round < parent.block.round
                 || verify_agg(
                     &record.block.parent_qc.agg,
                     &vote_digest(
                         &transcript.chain,
                         parent.block.epoch,
                         &parent.block.id(),
-                        parent.block.round,
+                        record.block.parent_qc.round,
                     ),
                     Domain::Vote,
                     &transcript.validator_set,
@@ -160,22 +162,24 @@ fn verify_linked_commit(
     if child.height != block.height.saturating_add(1)
         || child.epoch != block.epoch
         || commit_qc.block_id != child.id()
-        || commit_qc.round != child.round
+        || commit_qc.round < child.round
         || child.parent_qc.block_id != block.id()
-        || child.parent_qc.round != block.round
+        || child.parent_qc.round < block.round
     {
         return Err(VerifyError::InvalidCommitProof { index: 0 });
     }
+    // A QC's round is the round it was cast in, above the block's own round
+    // when the block was re-proposed.
     if verify_agg(
         &commit_qc.agg,
-        &vote_digest(chain, child.epoch, &child.id(), child.round),
+        &vote_digest(chain, child.epoch, &child.id(), commit_qc.round),
         Domain::Vote,
         validator_set,
     )
     .is_err()
         || verify_agg(
             &child.parent_qc.agg,
-            &vote_digest(chain, block.epoch, &block.id(), block.round),
+            &vote_digest(chain, block.epoch, &block.id(), child.parent_qc.round),
             Domain::Vote,
             validator_set,
         )

@@ -75,5 +75,7 @@ pub(crate) fn message_to_event(message: ConsensusMessage) -> Event {
         ConsensusMessage::Proposal(proposal) => Event::Proposal(proposal),
         ConsensusMessage::Vote(vote) => Event::Vote(vote),
         ConsensusMessage::Timeout(timeout) => Event::RemoteTimeout(timeout),
+        ConsensusMessage::RoundRecovery(request) => Event::RoundRecovery(request),
+        ConsensusMessage::NoEndorsement(ne) => Event::NoEndorsement(ne),
     }
 }

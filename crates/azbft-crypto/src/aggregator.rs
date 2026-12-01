@@ -5,9 +5,13 @@
 //!
 //! * a [`BlsAgg`] (QCs, app-hash certificates) aggregates signatures over one
 //!   message and is checked with one fast-aggregate-verify;
-//! * a [`TimeoutCert`] aggregates signatures over one message *per group*
-//!   (signers grouped by the high-QC/tip ranks they signed) and is checked with
-//!   one distinct-message aggregate verification.
+//! * a [`TimeoutCert`] (and a [`NoTipCert`]) aggregates signatures over one
+//!   message *per group* (signers grouped by the high-QC/tip ranks they signed)
+//!   and is checked with one distinct-message aggregate verification;
+//! * a [`NoEndorsementCert`] is a same-message aggregate under its own domain.
+//!
+//! [`verify_tip`] checks a tip statelessly: its author's signature, its parent
+//! QC, and the certificate that justified its round.
 //!
 //! Soundness of same-message aggregation requires every member key to carry a
 //! valid proof of possession; [`verify_vset_pops`] enforces that for every
@@ -21,7 +25,9 @@ use crate::domain::Domain;
 use azbft_types::{
     cert::{BlsAgg, SignerBitmap, TcGroup, TimeoutCert, TimeoutInfo},
     ids::{Hash, NodeId},
-    timeout_digest, vote_digest, QuorumCert, Round, ValidatorSet,
+    max_group_rank, no_endorsement_digest, timeout_digest, tip_signing_bytes, vote_digest,
+    FreshCert, HighExtend, NoEndorsementCert, NoTipCert, QuorumCert, Rank, Round, Tip,
+    ValidatorSet, BLS_SIGNATURE_BYTES,
 };
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -149,26 +155,27 @@ pub fn verify_vset_pops(vset: &ValidatorSet) -> bool {
     })
 }
 
-/// Whether a timeout statement is well formed for this protocol version:
-/// the reported high QC is below the timed-out round and no tip is reported.
+/// Whether a timeout statement is well formed: the reported QC is below the
+/// timed-out round, and a reported tip lies above its QC and not above the
+/// timed-out round (see [`TimeoutInfo::is_well_formed`]).
 pub fn timeout_info_is_well_formed(info: &TimeoutInfo) -> bool {
-    info.high_qc_round < info.round && info.high_tip_round == Round(0)
+    info.is_well_formed()
 }
 
-/// Build a [`TimeoutCert`] from verified timeouts for one `(epoch, round)`.
+/// Group verified timeout signatures for one `(epoch, round)` by statement and
+/// aggregate them into one signature.
 ///
 /// `entries` are `(signer, signed statement, signature bytes)`; entries for
 /// another epoch or round, malformed statements, non-members, repeated signers
-/// and undecodable signatures are skipped. `high_qc` must be the certificate
-/// of the largest reported `high_qc_round`; `None` is returned if it is not, or
-/// if nothing usable remains. Quorum is not checked here.
-pub fn aggregate_timeout_cert(
+/// and undecodable signatures are skipped. Returns the groups, sorted by
+/// `(high_qc_round, high_tip_round)`, and the aggregate; `None` when nothing
+/// usable remains. Quorum is not checked here.
+pub fn aggregate_timeout_groups(
     vset: &ValidatorSet,
     epoch: u64,
     round: Round,
     entries: &[(NodeId, TimeoutInfo, Vec<u8>)],
-    high_qc: QuorumCert,
-) -> Option<TimeoutCert> {
+) -> Option<(Vec<TcGroup>, [u8; BLS_SIGNATURE_BYTES])> {
     let mut groups: Vec<(TimeoutInfo, Vec<usize>)> = Vec::new();
     let mut seen = Vec::new();
     let mut sigs = Vec::new();
@@ -193,10 +200,6 @@ pub fn aggregate_timeout_cert(
         }
     }
     groups.sort_by_key(|(info, _)| (info.high_qc_round, info.high_tip_round));
-    let max = groups.last().map(|(info, _)| info.high_qc_round)?;
-    if high_qc.round != max {
-        return None;
-    }
     let agg_sig = aggregate_signatures(&sigs)?.to_bytes();
     let groups = groups
         .into_iter()
@@ -208,46 +211,71 @@ pub fn aggregate_timeout_cert(
             })
         })
         .collect::<Option<Vec<_>>>()?;
+    Some((groups, agg_sig))
+}
+
+/// Build a [`TimeoutCert`] from verified timeouts for one `(epoch, round)`
+/// (see [`aggregate_timeout_groups`]).
+///
+/// `high_extend` must have exactly the highest rank among the statements;
+/// `None` is returned if it does not, or if nothing usable remains.
+pub fn aggregate_timeout_cert(
+    vset: &ValidatorSet,
+    epoch: u64,
+    round: Round,
+    entries: &[(NodeId, TimeoutInfo, Vec<u8>)],
+    high_extend: HighExtend,
+) -> Option<TimeoutCert> {
+    let (groups, agg_sig) = aggregate_timeout_groups(vset, epoch, round, entries)?;
+    if max_group_rank(&groups)? != high_extend.rank() {
+        return None;
+    }
     Some(TimeoutCert {
         epoch,
         round,
         groups,
         agg_sig,
-        high_qc,
+        high_extend,
     })
 }
 
-/// Verify a [`TimeoutCert`] completely against `vset` on chain `chain`.
+/// Verify the grouped signatures of a timeout certificate for `(epoch, round)`
+/// and return the highest reported rank.
 ///
 /// * groups are non-empty, strictly sorted by `(high_qc_round, high_tip_round)`,
 ///   with canonical, non-empty, pairwise-disjoint signer bitmaps, and every
-///   statement is well formed for `tc.round` (see
-///   [`timeout_info_is_well_formed`]);
+///   statement is well formed for `round` (see [`timeout_info_is_well_formed`]);
 /// * the union of signers holds quorum stake;
 /// * `agg_sig` verifies as one aggregate over each group's distinct statement
-///   `timeout_digest(chain, info)` under `Domain::Timeout`;
-/// * `high_qc` certifies exactly the largest reported `high_qc_round`, and
-///   verifies as a QC of `tc.epoch` (or is the genesis QC when that round is 0).
-pub fn verify_timeout_cert(
+///   `timeout_digest(chain, info)` under `Domain::Timeout`.
+pub fn verify_timeout_groups(
     chain: &Hash,
-    tc: &TimeoutCert,
+    epoch: u64,
+    round: Round,
+    groups: &[TcGroup],
+    agg_sig: &[u8; BLS_SIGNATURE_BYTES],
     vset: &ValidatorSet,
-) -> Result<(), AggError> {
-    if tc.groups.is_empty() || tc.groups.len() > vset.len() {
+) -> Result<Rank, AggError> {
+    if groups.is_empty() || groups.len() > vset.len() {
         return Err(AggError::Malformed("group count"));
     }
     let mut union = SignerBitmap::zeros(vset.len());
     let mut stake = 0u64;
-    let mut messages = Vec::with_capacity(tc.groups.len());
-    let mut group_keys = Vec::with_capacity(tc.groups.len());
+    let mut messages = Vec::with_capacity(groups.len());
+    let mut group_keys = Vec::with_capacity(groups.len());
     let mut previous: Option<(Round, Round)> = None;
-    for group in &tc.groups {
-        let rank = (group.high_qc_round, group.high_tip_round);
-        if previous.is_some_and(|p| p >= rank) {
+    for group in groups {
+        let key = (group.high_qc_round, group.high_tip_round);
+        if previous.is_some_and(|p| p >= key) {
             return Err(AggError::Malformed("groups not strictly sorted"));
         }
-        previous = Some(rank);
-        let info = tc.info_of(group);
+        previous = Some(key);
+        let info = TimeoutInfo {
+            epoch,
+            round,
+            high_qc_round: group.high_qc_round,
+            high_tip_round: group.high_tip_round,
+        };
         if !timeout_info_is_well_formed(&info) {
             return Err(AggError::Malformed("timeout statement"));
         }
@@ -277,28 +305,186 @@ pub fn verify_timeout_cert(
     if stake < need {
         return Err(AggError::BelowQuorum { got: stake, need });
     }
-    let max = tc.max_high_qc_round().unwrap_or(Round(0));
-    if tc.high_qc.round != max {
-        return Err(AggError::Malformed("high QC is not the highest reported"));
-    }
-    if max == Round(0) {
-        if tc.high_qc != QuorumCert::genesis() {
-            return Err(AggError::Malformed("round-0 high QC is not genesis"));
-        }
-    } else {
-        verify_agg(
-            &tc.high_qc.agg,
-            &vote_digest(chain, tc.epoch, &tc.high_qc.block_id, tc.high_qc.round),
-            Domain::Vote,
-            vset,
-        )?;
-    }
-    let sig = BlsSignature::from_bytes(&tc.agg_sig).ok_or(AggError::Malformed("signature"))?;
+    let sig = BlsSignature::from_bytes(agg_sig).ok_or(AggError::Malformed("signature"))?;
     let message_refs: Vec<&[u8]> = messages.iter().map(|m| m.0.as_slice()).collect();
     if !aggregate_verify_distinct(Domain::Timeout, &message_refs, &group_keys, &sig) {
         return Err(AggError::BadSig);
     }
+    max_group_rank(groups).ok_or(AggError::Malformed("group count"))
+}
+
+/// Verify a QC of `epoch`, or accept the exact genesis QC at round 0.
+pub fn verify_qc(
+    chain: &Hash,
+    epoch: u64,
+    qc: &QuorumCert,
+    vset: &ValidatorSet,
+) -> Result<(), AggError> {
+    if qc.round == Round(0) {
+        if *qc != QuorumCert::genesis() {
+            return Err(AggError::Malformed("round-0 QC is not genesis"));
+        }
+        return Ok(());
+    }
+    verify_agg(
+        &qc.agg,
+        &vote_digest(chain, epoch, &qc.block_id, qc.round),
+        Domain::Vote,
+        vset,
+    )
+}
+
+/// Verify a [`TimeoutCert`] completely against `vset` on chain `chain`: its
+/// grouped signatures (see [`verify_timeout_groups`]), that `high_extend` has
+/// exactly the highest reported rank, and `high_extend` itself (a QC of
+/// `tc.epoch` or the genesis QC; or a tip of `tc.epoch` that passes
+/// [`verify_tip`]).
+pub fn verify_timeout_cert(
+    chain: &Hash,
+    tc: &TimeoutCert,
+    vset: &ValidatorSet,
+) -> Result<(), AggError> {
+    verify_timeout_cert_with(chain, tc, vset, &mut |qc| {
+        verify_qc(chain, tc.epoch, qc, vset).is_ok()
+    })
+}
+
+/// [`verify_timeout_cert`] with a caller-supplied QC check (for example one
+/// backed by a verification cache). `verify_qc` must accept exactly the QCs of
+/// `tc.epoch` that [`verify_qc`] accepts.
+pub fn verify_timeout_cert_with(
+    chain: &Hash,
+    tc: &TimeoutCert,
+    vset: &ValidatorSet,
+    verify_qc: &mut dyn FnMut(&QuorumCert) -> bool,
+) -> Result<(), AggError> {
+    let max = verify_timeout_groups(chain, tc.epoch, tc.round, &tc.groups, &tc.agg_sig, vset)?;
+    if tc.high_extend.rank() != max {
+        return Err(AggError::Malformed(
+            "high extension is not the highest reported",
+        ));
+    }
+    match &tc.high_extend {
+        HighExtend::Qc(qc) => {
+            if !verify_qc(qc) {
+                return Err(AggError::BadSig);
+            }
+        }
+        HighExtend::Tip(tip) => {
+            if tip.block.epoch != tc.epoch {
+                return Err(AggError::Malformed("tip epoch"));
+            }
+            verify_tip_with(chain, tip, vset, verify_qc)?;
+        }
+    }
     Ok(())
+}
+
+/// Verify a [`NoTipCert`]: grouped signatures for `(c.epoch, c.round)` whose
+/// highest reported rank is the QC rank of `c.high_qc`, and `c.high_qc` itself.
+pub fn verify_no_tip_cert_with(
+    chain: &Hash,
+    c: &NoTipCert,
+    vset: &ValidatorSet,
+    verify_qc: &mut dyn FnMut(&QuorumCert) -> bool,
+) -> Result<(), AggError> {
+    let max = verify_timeout_groups(chain, c.epoch, c.round, &c.groups, &c.agg_sig, vset)?;
+    if max != Rank::Qc(c.high_qc.round) {
+        return Err(AggError::Malformed("highest reported rank is not the QC"));
+    }
+    if !verify_qc(&c.high_qc) {
+        return Err(AggError::BadSig);
+    }
+    Ok(())
+}
+
+/// Verify a no-endorsement certificate: quorum stake of BLS signatures over
+/// `no_endorsement_digest(chain, nec.msg)` under `Domain::NoEndorsement`.
+pub fn verify_no_endorsement_cert(
+    chain: &Hash,
+    nec: &NoEndorsementCert,
+    vset: &ValidatorSet,
+) -> Result<(), AggError> {
+    verify_agg(
+        &nec.agg,
+        &no_endorsement_digest(chain, &nec.msg),
+        Domain::NoEndorsement,
+        vset,
+    )
+}
+
+/// Verify a tip statelessly (everything that does not need its parent block):
+///
+/// 1. `author_sig` is the author's identity-key signature (`Domain::Tip`) over
+///    [`tip_signing_bytes`] of the block, and the author is a member;
+/// 2. `block.round > block.parent_qc.round`, and the parent QC verifies (or is
+///    the genesis QC);
+/// 3. the fresh certificate matches the round gap: none when
+///    `block.round == parent_qc.round + 1`; otherwise an NEC for
+///    `(block.epoch, block.round, parent_qc.round)`, or a [`NoTipCert`] for
+///    `(block.epoch, block.round - 1)` whose high QC is the parent QC.
+///
+/// The author's schedule needs the parent block and is checked by the core
+/// before a vote.
+pub fn verify_tip(chain: &Hash, tip: &Tip, vset: &ValidatorSet) -> Result<(), AggError> {
+    let epoch = tip.block.epoch;
+    verify_tip_with(chain, tip, vset, &mut |qc| {
+        verify_qc(chain, epoch, qc, vset).is_ok()
+    })
+}
+
+/// [`verify_tip`] with a caller-supplied QC check for QCs of `tip.block.epoch`.
+pub fn verify_tip_with(
+    chain: &Hash,
+    tip: &Tip,
+    vset: &ValidatorSet,
+    verify_qc: &mut dyn FnMut(&QuorumCert) -> bool,
+) -> Result<(), AggError> {
+    let block = &tip.block;
+    let Some(author_key) = vset.pubkey_of(&block.author) else {
+        return Err(AggError::Malformed("tip author is not a member"));
+    };
+    if !crate::keypair::verify(
+        Domain::Tip,
+        &tip_signing_bytes(chain, block.epoch, &block.id()),
+        &tip.author_sig,
+        author_key,
+    ) {
+        return Err(AggError::BadSig);
+    }
+    let parent = &block.parent_qc;
+    if block.round <= parent.round {
+        return Err(AggError::Malformed("tip round is not above its parent QC"));
+    }
+    if !verify_qc(parent) {
+        return Err(AggError::BadSig);
+    }
+    let consecutive = parent.round.0.checked_add(1) == Some(block.round.0);
+    match (tip.fresh.as_deref(), consecutive) {
+        (None, true) => Ok(()),
+        (Some(_), true) | (None, false) => Err(AggError::Malformed("tip round justification")),
+        (Some(FreshCert::Nec(nec)), false) => {
+            if nec.msg.epoch != block.epoch
+                || nec.msg.round != block.round
+                || nec.msg.tip_qc_round != parent.round
+            {
+                return Err(AggError::Malformed("NEC does not justify the tip"));
+            }
+            verify_no_endorsement_cert(chain, nec, vset)
+        }
+        (Some(FreshCert::NoTip(c)), false) => {
+            if c.epoch != block.epoch
+                || c.round.0.checked_add(1) != Some(block.round.0)
+                || c.high_qc.round != parent.round
+                || c.high_qc.block_id != parent.block_id
+            {
+                return Err(AggError::Malformed(
+                    "no-tip certificate does not justify the tip",
+                ));
+            }
+            verify_no_tip_cert_with(chain, c, vset, verify_qc)
+        }
+    }
 }
 
 #[cfg(test)]
