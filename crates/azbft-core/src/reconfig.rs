@@ -11,7 +11,15 @@ use azbft_types::{
     ValidatorSet,
 };
 
-/// Verifies that `block` is committed by a certified child in the next round.
+/// Verifies that `block` is committed by a certified child: two QCs in
+/// consecutive rounds.
+///
+/// * `commit_qc` certifies `child` in `child`'s own round;
+/// * `child.parent_qc` certifies `block`, in a round at least `block.round`
+///   (above it when `block` was re-proposed);
+/// * `child.round == child.parent_qc.round + 1`: the two QCs are in
+///   consecutive rounds.
+///
 /// Both quorum certificates must verify against `vset`.
 pub fn verify_two_chain_commit(
     chain: &Hash,
@@ -35,7 +43,7 @@ pub fn verify_two_chain_commit(
     {
         return false;
     }
-    if child.parent_qc.block_id != block.id() || child.parent_qc.round != block.round {
+    if child.parent_qc.block_id != block.id() || child.parent_qc.round < block.round {
         return false;
     }
     if verify_agg(
@@ -48,7 +56,7 @@ pub fn verify_two_chain_commit(
     {
         return false;
     }
-    child.round.0 == block.round.0 + 1
+    child.parent_qc.round.0.checked_add(1) == Some(child.round.0)
 }
 
 /// Verifies a generic two-chain commit certificate against `vset`.

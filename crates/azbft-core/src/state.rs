@@ -1,6 +1,8 @@
 //! Consensus state machine state + the `Signer` injection point.
 //!
-//! `ConsensusCore` is the sans-IO core of the Jolteon 2-chain BFT protocol.
+//! `ConsensusCore` is the sans-IO core of the two-chain BFT protocol with
+//! MonadBFT's tail-fork resistance (tips, re-proposals and no-endorsement
+//! certificates).
 //! It owns no clocks, no sockets, no threads: every effect leaves as a
 //! [`Command`](crate::command::Command), every input arrives as an
 //! [`Event`](crate::event::Event). The only injected capability is signing,
@@ -50,12 +52,13 @@ pub(crate) struct CollectedSig {
 /// Collected per-`(round, block_id)` vote signatures, keyed for QC formation.
 pub(crate) type VoteSet = Vec<CollectedSig>;
 
-/// One collected timeout: its signature, signed statement and carried QC.
+/// One collected timeout: its signature, signed statement and the extension
+/// backing it.
 #[derive(Clone, Debug)]
 pub(crate) struct CollectedTimeout {
     pub(crate) sig: CollectedSig,
     pub(crate) info: TimeoutInfo,
-    pub(crate) high_qc: QuorumCert,
+    pub(crate) high_extend: HighExtend,
 }
 
 /// Why a core does not sign: its validator set is not fully BLS-keyed with
@@ -70,6 +73,8 @@ pub enum SigningBlocked {
 
 /// Bound on remembered verified QC encodings (verification cache).
 pub(crate) const VERIFIED_QC_CACHE: usize = 64;
+/// Bound on remembered verified tip encodings (verification cache).
+pub(crate) const VERIFIED_TIP_CACHE: usize = 16;
 
 /// The replicated-state-machine core. One per validator.
 pub struct ConsensusCore {
@@ -87,13 +92,39 @@ pub struct ConsensusCore {
     pub(crate) leader_mode: LeaderSchedule,
     /// The round this node currently considers itself in.
     pub(crate) round: Round,
-    /// Highest QC this node has verified — drives proposal `parent_qc` and
-    /// the safety lock.
+    /// Highest QC this node has verified — drives proposal `parent_qc`, and is
+    /// reported in timeouts when no higher tip is held.
     pub(crate) high_qc: QuorumCert,
+    /// The block `high_qc` certifies, when known. Persisted with it.
+    pub(crate) high_qc_block: Option<Block>,
+    /// The tip this node last voted for, kept while its round is above
+    /// `high_qc.round`. Reported in timeouts instead of `high_qc`.
+    pub(crate) high_tip: Option<Tip>,
     /// Highest TC formed/seen — lets the next leader justify a round jump.
     pub(crate) high_tc: Option<TimeoutCert>,
-    /// The two safety rules (vote monotonicity + lock / commit).
+    /// The voting watermarks (one vote per round, no-endorsements, proposals).
     pub(crate) safety: SafetyRules,
+    /// The rank a restored safety snapshot reported. Until the core again holds
+    /// certificates of at least this rank it emits no signed output.
+    pub(crate) required_rank: Rank,
+    /// The round and block of this node's last vote (in memory only).
+    pub(crate) voted_in_round: Option<(Round, Hash)>,
+    /// No-endorsements collected by this node as leader: `(round, statement)`.
+    pub(crate) no_endorsements: BTreeMap<(Round, NoEndorsement), VoteSet>,
+    /// The NEC this node formed as leader of its current round, if any.
+    pub(crate) nec: Option<NoEndorsementCert>,
+    /// The last round this node asked for no-endorsements in.
+    pub(crate) last_recovery_round: Round,
+    /// The `(round, parent)` this node last requested a payload for.
+    pub(crate) payload_requested: Option<(Round, Hash)>,
+    /// Votes this node cast below its monitored two-chain lock (a monitor,
+    /// see [`SafetyRules::preferred_round`]).
+    pub(crate) votes_below_lock: u64,
+    /// Blocks whose payload the host holds: delivered through the proposal
+    /// path (which the host enters only with the payload), committed or
+    /// synchronized, restored, or announced with `Event::PayloadAvailable`. A
+    /// leader re-proposes only a tip in this set.
+    pub(crate) available: BTreeSet<Hash>,
     /// All blocks we've seen, plus commit bookkeeping.
     pub(crate) tree: BlockTree,
     /// Height/time predecessor for a block whose parent QC is this epoch's
@@ -134,10 +165,12 @@ pub struct ConsensusCore {
     /// staged at a time; a new `Request*` may replace an uncertified request but
     /// cannot replace a transition after its first QC.
     pub(crate) pending_reconfig: Option<Reconfig>,
-    /// The latest round carrying the locked transition that obtained a QC: set in
+    /// The latest round in which the locked transition obtained a QC: set in
     /// `process_qc` when a verified QC certifies a known reconfiguration block
-    /// (to that block's round). Read by the epoch-ending vote gate, which permits
-    /// its adjacent child and otherwise only an exact retry of `pending_reconfig`.
+    /// (to the QC's round, which is above the block's own round when it was
+    /// re-proposed). Read by the epoch-ending vote gate, which permits a block
+    /// of the next round (the adjacent child) and otherwise only an exact retry
+    /// of `pending_reconfig`.
     /// `None` until a reconfiguration is certified; until then the gate never fires.
     pub(crate) epoch_ending_round: Option<Round>,
     /// First verified vote seen from each (round, voter) pair. Used by the
@@ -162,15 +195,13 @@ pub struct ConsensusCore {
     /// The chain's genesis hash, bound into every vote, timeout, proposal and
     /// reconfiguration signature so none is valid on another chain.
     pub(crate) chain: Hash,
-    /// The verified QC that set `safety.preferred_round` (genesis while 0), and
-    /// the block it certifies when known. Persisted with the watermarks.
-    pub(crate) lock_qc: QuorumCert,
-    pub(crate) lock_block: Option<Block>,
     /// Set when this core must not sign (see [`SigningBlocked`]).
     pub(crate) signing_blocked: Option<SigningBlocked>,
     /// Recently verified QC encodings (`blake3(borsh(qc))`), oldest first, so
     /// the same certificate carried by many timeouts is verified once.
     pub(crate) verified_qcs: std::collections::VecDeque<Hash>,
+    /// Recently verified tip encodings, oldest first.
+    pub(crate) verified_tips: std::collections::VecDeque<Hash>,
     /// Temporarily removed validators and their earliest return epochs.
     ///
     /// Entries are inserted when jail reconfigurations commit, carried across
@@ -216,13 +247,18 @@ impl ConsensusCore {
     }
 
     /// Build a core with an injected signer, optionally restoring the
-    /// safety-critical watermarks from a crash-recovered snapshot.
+    /// safety-critical state from a crash-recovered snapshot.
     ///
-    /// `restored = Some((last_voted_round, preferred_round))` initializes
-    /// [`SafetyRules`] to those persisted values (so a node rebuilt after a
-    /// crash refuses to double-vote or break a lock it established before
-    /// crashing); `None` starts fresh. The driver injects the restored pair
-    /// only when the loaded snapshot's epoch matches this core's `epoch`.
+    /// `restored = Some(snapshot)` installs its watermarks (`last_voted_round`,
+    /// `last_proposed_round`, `no_endorse`), so a node rebuilt after a crash
+    /// does not vote, propose or send a no-endorsement twice in a round, and
+    /// records the rank the snapshot reported. The snapshot's certificates are
+    /// installed by [`restore_safety_certificates`](Self::restore_safety_certificates)
+    /// once the block tree is restored; until the core holds certificates of at
+    /// least the recorded rank it emits no vote, timeout, proposal,
+    /// no-endorsement or `Persist` ([`certificates_missing`](Self::certificates_missing)).
+    /// `None` starts fresh. The driver passes the snapshot only when its epoch
+    /// matches this core's `epoch`.
     ///
     /// The validator set must give every member a BLS key with a valid proof of
     /// possession, and a member's injected vote key must be its registered key;
@@ -234,16 +270,19 @@ impl ConsensusCore {
         vset: ValidatorSet,
         base_timer: u64,
         signer: Box<dyn Signer>,
-        restored: Option<(Round, Round)>,
+        restored: Option<&SafetySnapshot>,
         operator_pk: Vec<u8>,
     ) -> Self {
         let me = signer.node_id();
         let safety = restored
-            .map(|(last_voted_round, preferred_round)| SafetyRules {
-                last_voted_round,
-                preferred_round,
+            .map(|snapshot| SafetyRules {
+                last_voted_round: snapshot.last_voted_round,
+                last_proposed_round: snapshot.last_proposed_round,
+                no_endorse: snapshot.no_endorse,
+                preferred_round: Round(0),
             })
             .unwrap_or_default();
+        let required_rank = restored.map_or(Rank::Qc(Round(0)), SafetySnapshot::rank);
         let signing_blocked = signing_blocked_for(&vset, me, signer.as_ref());
         Self {
             me,
@@ -251,8 +290,18 @@ impl ConsensusCore {
             vset,
             round: Round(1),
             high_qc: QuorumCert::genesis(),
+            high_qc_block: None,
+            high_tip: None,
             high_tc: None,
             safety,
+            required_rank,
+            voted_in_round: None,
+            no_endorsements: BTreeMap::new(),
+            nec: None,
+            last_recovery_round: Round(0),
+            payload_requested: None,
+            votes_below_lock: 0,
+            available: BTreeSet::new(),
             tree: BlockTree::new(),
             chain_anchor: ChainAnchorV2::default(),
             pacemaker: Pacemaker::new(base_timer),
@@ -271,9 +320,8 @@ impl ConsensusCore {
             operator_set: OperatorSet::single(operator_pk),
             chain,
             signing_blocked,
-            lock_qc: QuorumCert::genesis(),
-            lock_block: None,
             verified_qcs: std::collections::VecDeque::new(),
+            verified_tips: std::collections::VecDeque::new(),
             jailed: BTreeMap::new(),
             consumed_evidence: BTreeSet::new(),
             leader_mode: LeaderSchedule::default(),
@@ -297,8 +345,7 @@ impl ConsensusCore {
     }
     /// Restore the smallest certified frontier needed to resume safely after a
     /// process restart. The durable commit certificate proves both the committed
-    /// tip and its certified child; the latter is the only safe high-QC parent
-    /// after restored locking watermarks have moved beyond genesis.
+    /// tip and its certified child, whose QC becomes `high_qc` when higher.
     pub fn restore_committed_tip(&mut self, cert: &CommitCert) -> Result<(), &'static str> {
         if cert.block.epoch != self.epoch || cert.child.epoch != self.epoch {
             return Err("durable tip epoch does not match the active core");
@@ -321,11 +368,14 @@ impl ConsensusCore {
             .safety
             .last_voted_round
             .0
+            .max(self.safety.last_proposed_round.0)
             .max(cert.commit_qc.round.0)
             .checked_add(1)
             .ok_or("durable tip recovery round overflow")?;
 
         self.tree.insert(cert.block.clone());
+        self.available.insert(cert.block.id());
+        self.available.insert(cert.child.id());
         let marked = self.tree.commit(cert.block.id());
         if marked.len() != 1 || marked[0].id() != cert.block.id() {
             return Err("durable tip recovery requires a fresh block tree");
@@ -333,16 +383,9 @@ impl ConsensusCore {
         self.tree.insert(cert.child.clone());
         if cert.commit_qc.round >= self.high_qc.round {
             self.high_qc = cert.commit_qc.clone();
+            self.high_qc_block = Some(cert.child.clone());
         }
-        // The verified commit QC also carries the lock when it is at or above
-        // the restored lock round, as any verified QC does in `process_qc`.
-        if cert.commit_qc.round > self.lock_qc.round
-            && cert.commit_qc.round >= self.safety.preferred_round
-        {
-            self.safety.observe_qc_round(cert.commit_qc.round);
-            self.lock_qc = cert.commit_qc.clone();
-            self.lock_block = Some(cert.child.clone());
-        }
+        self.safety.observe_certified(&cert.child);
         if self.round.0 < next_round {
             self.round = Round(next_round);
         }
@@ -364,27 +407,64 @@ impl ConsensusCore {
         self.signing_blocked
     }
 
-    /// Whether the core holds a lock round (restored with its watermarks)
-    /// without the certificate of that round. Until
-    /// [`restore_lock`](Self::restore_lock) succeeds, or a verified QC at or
-    /// above the lock round arrives, the core emits no vote, timeout or
-    /// proposal and no `Command::Persist`.
-    pub fn lock_certificate_missing(&self) -> bool {
-        self.lock_qc.round < self.safety.preferred_round
+    /// Whether the core was restored from a snapshot reporting a higher rank
+    /// than the certificates it now holds. Until
+    /// [`restore_safety_certificates`](Self::restore_safety_certificates)
+    /// succeeds, or verified certificates of at least that rank arrive, the
+    /// core emits no vote, timeout, proposal, no-endorsement or
+    /// `Command::Persist`: a timeout would report a lower rank than this
+    /// validator reported before the restart, and a snapshot would persist it.
+    pub fn certificates_missing(&self) -> bool {
+        self.local_rank() < self.required_rank
+    }
+
+    /// The highest extension this node reports in a timeout: its high tip when
+    /// it holds one, otherwise its high QC.
+    pub fn high_extend(&self) -> HighExtend {
+        match &self.high_tip {
+            Some(tip) => HighExtend::Tip(Box::new(tip.clone())),
+            None => HighExtend::Qc(self.high_qc.clone()),
+        }
+    }
+
+    /// The rank of [`high_extend`](Self::high_extend).
+    pub fn local_rank(&self) -> Rank {
+        match &self.high_tip {
+            Some(tip) => tip.rank(),
+            None => Rank::Qc(self.high_qc.round),
+        }
+    }
+
+    /// The tip this node last voted for, while above its high QC.
+    pub fn high_tip(&self) -> Option<&Tip> {
+        self.high_tip.as_ref()
+    }
+
+    /// The voting watermarks.
+    pub fn safety_rules(&self) -> &SafetyRules {
+        &self.safety
+    }
+
+    /// How many votes this node cast below its monitored two-chain lock. The
+    /// lock gates nothing; a vote below it is not unsafe, but its count is a
+    /// monitor of the claim that the rule set implies the lock in practice.
+    pub fn votes_below_lock(&self) -> u64 {
+        self.votes_below_lock
     }
 
     /// Take a snapshot of the safety-critical state for durable persistence.
-    /// Reads only the public watermark fields of [`SafetyRules`]; `azbft-safety`
-    /// logic is untouched. Used by the `handle()` wrapper to detect a change
-    /// (and prepend [`Command::Persist`](crate::command::Command::Persist)) and
-    /// by the driver to serialize what to fsync.
-    pub(crate) fn safety_snapshot(&self) -> SafetySnapshot {
+    /// Used by the `handle()` wrapper to detect a change (and prepend
+    /// [`Command::Persist`](crate::command::Command::Persist)) and by the
+    /// driver to serialize what to fsync.
+    pub fn safety_snapshot(&self) -> SafetySnapshot {
         SafetySnapshot {
             epoch: self.epoch,
             last_voted_round: self.safety.last_voted_round,
-            preferred_round: self.safety.preferred_round,
-            lock_qc: self.lock_qc.clone(),
-            lock_block: self.lock_block.clone(),
+            last_proposed_round: self.safety.last_proposed_round,
+            no_endorse: self.safety.no_endorse,
+            high_qc: self.high_qc.clone(),
+            high_qc_block: self.high_qc_block.clone(),
+            high_tip: self.high_tip.clone(),
         }
     }
 
@@ -393,15 +473,18 @@ impl ConsensusCore {
     /// votes for, with its uncommitted ancestors, until it is committed).
     ///
     /// Call after [`restore_committed_tip`](Self::restore_committed_tip) and
-    /// before [`restore_lock`](Self::restore_lock), parents before children.
+    /// before [`restore_safety_certificates`](Self::restore_safety_certificates),
+    /// parents before children.
     /// The block must belong to this epoch, extend a block already in the tree
     /// (or the epoch's genesis QC), carry a header valid for that parent, and a
     /// parent QC that verifies against this epoch's validator set. Nothing else
-    /// changes: watermarks, `high_qc` and the round are left to `restore_lock`.
+    /// changes: watermarks, `high_qc` and the round are left to
+    /// `restore_safety_certificates`.
     ///
-    /// Restoring these blocks is what lets a validator build on, and serve to
-    /// peers, the block its persisted lock certifies when no peer still holds
-    /// it in memory, for example after every validator restarted.
+    /// Restoring these blocks is what lets a validator build on, re-propose,
+    /// and serve to peers, the blocks its persisted high QC and tip refer to
+    /// when no peer still holds them in memory, for example after every
+    /// validator restarted.
     pub fn restore_uncommitted_block(&mut self, block: &Block) -> Result<(), &'static str> {
         if block.epoch != self.epoch {
             return Err("restored block is not in the active epoch");
@@ -409,14 +492,7 @@ impl ConsensusCore {
         if self.tree.get(&block.id()).is_some() {
             return Ok(());
         }
-        let parent = if block.parent_qc.round.0 == 0 {
-            Some(self.chain_anchor)
-        } else {
-            self.tree
-                .get(&block.parent_qc.block_id)
-                .map(ChainAnchorV2::from_block)
-        };
-        let Some(parent) = parent else {
+        let Some(parent) = self.parent_anchor(block) else {
             return Err("restored block extends an unknown parent");
         };
         if validate_block_header_v2(block, parent, None).is_err() {
@@ -431,81 +507,95 @@ impl ConsensusCore {
             return Err("restored block parent certificate does not verify");
         }
         self.tree.insert(block.clone());
+        self.available.insert(block.id());
         Ok(())
     }
 
-    /// Restore the persisted lock certificate (and its block) after a restart.
+    /// Restore the persisted high QC (and its block) and high tip after a
+    /// restart.
     ///
     /// Call after [`restore_committed_tip`](Self::restore_committed_tip) and any
     /// [`restore_uncommitted_block`](Self::restore_uncommitted_block), with the
-    /// `lock_qc`/`lock_block` of the same snapshot whose watermarks were passed
-    /// to [`with_signer_restored`](Self::with_signer_restored). The QC must be
-    /// at the restored lock round (every persisted snapshot carries the
-    /// certificate of its lock round) and verify; it becomes `high_qc` when
-    /// higher, and the round moves past it. The block is taken from `block` or,
-    /// when absent, from the restored tree. It is installed when it is the
-    /// block the QC certifies and its parent is in the tree (or it extends the
-    /// epoch's genesis QC); otherwise only the certificate is restored and the
-    /// block is recovered from peers. A certificate below the lock round, or
-    /// the genesis QC, restores nothing: it is accepted only when the core
-    /// already holds a certificate at its lock round (from the durable tip),
-    /// and refused otherwise.
-    pub fn restore_lock(
+    /// `high_qc`, `high_qc_block` and `high_tip` of the same snapshot passed to
+    /// [`with_signer_restored`](Self::with_signer_restored). The QC must verify
+    /// (or be the genesis QC); it becomes `high_qc` when at least as high, and
+    /// the round moves past it. Its block is taken from `high_qc_block` or the
+    /// restored tree and installed when its parent is known; otherwise it is
+    /// recovered from peers. The tip must be of this epoch and verify; it is
+    /// kept while its round is above `high_qc`. Fails when a certificate does
+    /// not verify or the restored rank is below the snapshot's rank, which
+    /// leaves [`certificates_missing`](Self::certificates_missing) set: the host
+    /// must then stop.
+    pub fn restore_safety_certificates(
         &mut self,
-        qc: &QuorumCert,
-        block: Option<&Block>,
+        high_qc: &QuorumCert,
+        high_qc_block: Option<&Block>,
+        high_tip: Option<&Tip>,
     ) -> Result<(), &'static str> {
-        if qc.round > self.safety.preferred_round {
-            return Err("lock certificate is above the restored lock");
-        }
-        if qc.round < self.safety.preferred_round || qc.round.0 == 0 {
-            // Nothing to restore: fine only when the core already holds a
-            // certificate at its lock round (a durable tip at or above it).
-            if !self.lock_certificate_missing() {
-                return Ok(());
+        if high_qc.round.0 == 0 {
+            if *high_qc != QuorumCert::genesis() {
+                return Err("restored round-0 certificate is not the genesis QC");
             }
-            return Err(if qc.round.0 == 0 {
-                "lock certificate is missing for a non-zero lock"
-            } else {
-                "lock certificate is below the restored lock"
-            });
+        } else if !self.qc_verified(high_qc) {
+            return Err("restored high QC does not verify");
         }
-        if !self.qc_verified(qc) {
-            return Err("lock certificate does not verify");
-        }
-        if qc.round > self.high_qc.round {
-            self.high_qc = qc.clone();
-        }
-        let next = qc.round.0.checked_add(1).ok_or("lock round overflow")?;
-        if self.round.0 < next {
-            self.round = Round(next);
-        }
-        self.lock_qc = qc.clone();
-        let from_tree = self.tree.get(&qc.block_id).cloned();
-        let Some(block) = block.or(from_tree.as_ref()) else {
-            return Ok(());
-        };
-        if block.id() != qc.block_id || block.epoch != self.epoch || block.round != qc.round {
-            return Err("lock block is not the certified block");
-        }
-        if from_tree.is_none() {
-            let parent = if block.parent_qc.round.0 == 0 {
-                Some(self.chain_anchor)
-            } else {
-                self.tree
-                    .get(&block.parent_qc.block_id)
-                    .map(ChainAnchorV2::from_block)
-            };
-            let Some(parent) = parent else {
-                return Ok(());
-            };
-            if validate_block_header_v2(block, parent, None).is_err() {
-                return Err("lock block header is invalid");
+        if high_qc.round >= self.high_qc.round {
+            self.high_qc = high_qc.clone();
+            let from_tree = self.tree.get(&high_qc.block_id).cloned();
+            match high_qc_block.or(from_tree.as_ref()) {
+                Some(block) if high_qc.round.0 != 0 => {
+                    if block.id() != high_qc.block_id
+                        || block.epoch != self.epoch
+                        || block.round > high_qc.round
+                    {
+                        return Err("restored high-QC block is not the certified block");
+                    }
+                    if from_tree.is_none() {
+                        if let Some(parent) = self.parent_anchor(block) {
+                            if validate_block_header_v2(block, parent, None).is_err() {
+                                return Err("restored high-QC block header is invalid");
+                            }
+                            self.tree.insert(block.clone());
+                        }
+                    }
+                    self.high_qc_block = Some(block.clone());
+                }
+                _ => self.high_qc_block = None,
             }
-            self.tree.insert(block.clone());
+            let next = high_qc.round.0.checked_add(1).ok_or("round overflow")?;
+            if self.round.0 < next {
+                self.round = Round(next);
+            }
         }
-        self.lock_block = Some(block.clone());
+        if let Some(tip) = high_tip {
+            if tip.block.epoch != self.epoch {
+                return Err("restored tip is not in the active epoch");
+            }
+            if !self.tip_verified(tip) {
+                return Err("restored tip does not verify");
+            }
+            if tip.block.round > self.high_qc.round
+                && self.high_tip.as_ref().is_none_or(|t| tip.rank() > t.rank())
+            {
+                self.high_tip = Some(tip.clone());
+            }
+        }
+        if self.certificates_missing() {
+            return Err("restored certificates are below the persisted rank");
+        }
         Ok(())
+    }
+
+    /// The anchor of `block`'s parent: the epoch's chain anchor for a block on
+    /// the genesis QC, otherwise the parent block when it is in the tree.
+    pub(crate) fn parent_anchor(&self, block: &Block) -> Option<ChainAnchorV2> {
+        if block.parent_qc.round.0 == 0 {
+            Some(self.chain_anchor)
+        } else {
+            self.tree
+                .get(&block.parent_qc.block_id)
+                .map(ChainAnchorV2::from_block)
+        }
     }
 
     // ---- test / inspection accessors ----
@@ -540,6 +630,12 @@ impl ConsensusCore {
     /// Returns the block certified by the current high QC when it is present.
     pub fn high_qc_block(&self) -> Option<Block> {
         self.tree.get(&self.high_qc.block_id).cloned()
+    }
+
+    /// Whether the host holds the payload of block `id`, as far as this core
+    /// knows (see `Event::PayloadAvailable`).
+    pub fn payload_available(&self, id: &Hash) -> bool {
+        self.available.contains(id)
     }
 
     /// Whether the current epoch's in-memory block tree contains `id`.
@@ -587,24 +683,58 @@ impl ConsensusCore {
         ))
     }
 
-    /// The leader that must have authored proposal block `b`.
+    /// The leader that must have authored block `b` (the leader of its own
+    /// round after its parent).
     pub fn proposal_leader(&self, b: &Block) -> Option<NodeId> {
         self.leader_after_parent(b.round, &b.parent_qc)
     }
 
-    /// The leader of the current round if this node proposed now, extending `high_qc`.
+    /// The leader that must have signed `proposal`: the leader of the proposal
+    /// round after the proposed block's parent. For a fresh proposal this is
+    /// the block's author; a re-proposal is signed by the leader of the round it
+    /// re-proposes in.
+    pub fn proposal_signer(&self, proposal: &Proposal) -> Option<NodeId> {
+        self.leader_after_parent(proposal.round, &proposal.tip.block.parent_qc)
+    }
+
+    /// The leader of the current round: the leader of a proposal extending
+    /// [`round_parent`](Self::round_parent) of the current round.
     pub fn current_leader(&self) -> Option<NodeId> {
-        self.leader_after_parent(self.round, &self.high_qc)
+        self.leader_after_parent(self.round, &self.round_parent(self.round))
+    }
+
+    /// The timeout certificate that justifies proposals in round `r`: the
+    /// highest TC when it is for `r - 1` and `r` does not follow `high_qc`.
+    pub fn round_tc(&self, r: Round) -> Option<&TimeoutCert> {
+        if self.high_qc.round.0.checked_add(1) == Some(r.0) {
+            return None;
+        }
+        self.high_tc
+            .as_ref()
+            .filter(|tc| tc.round.0.checked_add(1) == Some(r.0))
+    }
+
+    /// The QC every valid proposal of round `r` builds on, as far as this node
+    /// knows: `high_qc` when `r` follows it, otherwise the high-extension QC of
+    /// the justifying timeout certificate (the QC itself, or the reported tip's
+    /// parent QC). The leader of `r` is the leader after this QC in every case,
+    /// whether the round re-proposes a tip or proposes a fresh block.
+    pub fn round_parent(&self, r: Round) -> QuorumCert {
+        match self.round_tc(r) {
+            Some(tc) => tc.high_qc().clone(),
+            None => self.high_qc.clone(),
+        }
     }
 
     /// Best-effort leaders of the next `count` rounds from the current one, for
     /// forwarding transactions ahead of time. Each assumes the round extends the
-    /// current `high_qc`; a later certificate can change them.
+    /// current round's parent; a later certificate can change them.
     pub fn upcoming_leaders(&self, count: usize) -> Vec<NodeId> {
+        let parent = self.round_parent(self.round);
         (0..count as u64)
             .map(|k| {
                 let r = Round(self.round.0 + k);
-                self.leader_after_parent(r, &self.high_qc)
+                self.leader_after_parent(r, &parent)
                     .unwrap_or_else(|| self.leader(r))
             })
             .collect()

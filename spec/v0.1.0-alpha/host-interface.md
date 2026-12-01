@@ -26,14 +26,23 @@ signed output.
 
 The Host may deliver:
 
-- `Proposal`, `Vote`, and `RemoteTimeout`: signed consensus messages;
+- `Proposal`, `Vote`, `RemoteTimeout`, `RoundRecovery` and `NoEndorsement`:
+  signed consensus messages;
 - `LocalTimeout(round)`: expiry of a timer previously requested by the core;
 - `PayloadReady { context, payload }`: result of an earlier payload request;
 - `RequestReconfig`: operator-authorized next validator set;
 - `RequestRemoval`: evidence-authorized validator removal;
 - `RequestJail`: operator-authorized temporary removal with a return epoch;
 - `SyncApply { blocks, commit_qc }`: an already validated synchronization
-  segment and its commit QC.
+  segment and its commit QC;
+- `AncestorsImported`: blocks were added with `import_live_ancestors`;
+- `PayloadAvailable(block_id)`: the Host now holds that block's payload.
+
+The last two let a leader that must re-propose a tip, but lacked its parent or
+its payload, re-evaluate. The Host delivers a `Proposal` only once it holds
+the proposed block's payload (and, for a re-proposal, has obtained the
+original payload, which it validates as it would the fresh block), so every
+proposed block the core has seen counts as one whose payload is held.
 
 The Host MUST preserve message bytes until decoding and signature verification.
 It MUST use the logical time supplied to the transition for live timestamp
@@ -53,8 +62,8 @@ The core may return:
 - `Equivocation(proof)`: retain or forward verified double-sign evidence.
 
 The Host MUST process commands in vector order. When handling an event changes
-`last_voted_round` or `preferred_round`, `Persist` is placed before messages or
-commits that depend on that state. The Host MUST atomically persist and force
+the safety snapshot (watermarks, high QC or high tip), `Persist` is placed
+before messages or commits that depend on that state. The Host MUST atomically persist and force
 that snapshot before continuing with later commands in the batch.
 
 The Host MUST treat stale timers and stale payload results as discardable. It

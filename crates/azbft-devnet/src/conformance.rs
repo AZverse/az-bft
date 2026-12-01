@@ -6,8 +6,8 @@ use azbft_crypto::aggregator::{aggregate_timeout_cert, verify_agg, verify_timeou
 use azbft_crypto::domain::Domain;
 use azbft_crypto::test_keys::{validator_set, TestValidator};
 use azbft_types::{
-    timeout_digest, vote_digest, BlsAgg, EquivocationProof, Hash, NodeId, OperatorSet, QuorumCert,
-    Reconfig, Round, Signed, TimeoutCert, TimeoutInfo, ValidatorSet, Vote,
+    timeout_digest, vote_digest, BlsAgg, EquivocationProof, Hash, HighExtend, NodeId, OperatorSet,
+    QuorumCert, Reconfig, Round, Signed, TimeoutCert, TimeoutInfo, ValidatorSet, Vote,
 };
 use borsh::BorshSerialize;
 use std::fmt::Write as _;
@@ -79,7 +79,7 @@ fn timeout_cert(
             )
         })
         .collect::<Vec<(NodeId, TimeoutInfo, Vec<u8>)>>();
-    aggregate_timeout_cert(vset, 0, round, &entries, high_qc.clone())
+    aggregate_timeout_cert(vset, 0, round, &entries, HighExtend::Qc(high_qc.clone()))
         .ok_or(FixtureError::Invariant("timeout certificate did not form"))
 }
 
@@ -170,7 +170,7 @@ pub fn build_fixture_set() -> Result<Vec<FixtureArtifact>, FixtureError> {
     // Signers reported QC round 7; a certificate presenting a lower high QC
     // (here the genesis QC) is invalid.
     let mut lower_high_qc_tc = valid_tc.clone();
-    lower_high_qc_tc.high_qc = QuorumCert::genesis();
+    lower_high_qc_tc.high_extend = HighExtend::Qc(QuorumCert::genesis());
     if verify_timeout_cert(&chain, &valid_tc, &validator_set).is_err() {
         return Err(FixtureError::Invariant("valid TC did not verify"));
     }

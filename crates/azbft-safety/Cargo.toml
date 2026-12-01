@@ -8,6 +8,7 @@ publish = false
 
 [dependencies]
 azbft-types = { package = "azbft-types", path = "../azbft-types" }
+borsh.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true

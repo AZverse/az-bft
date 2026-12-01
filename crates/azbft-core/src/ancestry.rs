@@ -57,15 +57,21 @@ impl ConsensusCore {
                 .tree
                 .get(&blocks[0].parent_qc.block_id)
                 .ok_or("unknown ancestry anchor")?;
+            // A re-proposed anchor is certified in a round above its own.
             if anchor.epoch != self.epoch
-                || anchor.round != blocks[0].parent_qc.round
+                || blocks[0].parent_qc.round < anchor.round
                 || anchor.reconfig.is_some()
             {
                 return Err("invalid ancestry anchor");
             }
             verify_agg(
                 &blocks[0].parent_qc.agg,
-                &vote_digest(&self.chain, self.epoch, &anchor.id(), anchor.round),
+                &vote_digest(
+                    &self.chain,
+                    self.epoch,
+                    &anchor.id(),
+                    blocks[0].parent_qc.round,
+                ),
                 Domain::Vote,
                 &self.vset,
             )
@@ -110,7 +116,7 @@ impl ConsensusCore {
                 .map_or(target_qc, |child| &child.parent_qc);
             if certificate.round.0 == 0
                 || certificate.block_id != block.id()
-                || certificate.round != block.round
+                || certificate.round < block.round
             {
                 return Err("ancestry certificate mismatch");
             }

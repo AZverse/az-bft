@@ -6,6 +6,7 @@ pub mod command;
 pub mod event;
 pub mod evidence;
 pub mod handle;
+mod leader;
 pub mod pacemaker;
 pub mod reconfig;
 pub mod state;

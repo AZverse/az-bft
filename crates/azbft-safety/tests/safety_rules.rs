@@ -20,14 +20,20 @@ fn block(round: u64, parent_round: u64) -> Block {
 }
 
 #[test]
-fn safety_rules_prevent_double_vote_and_locked_parent_regression() {
+fn safety_rules_prevent_double_votes_and_keep_the_lock_as_a_monitor() {
     let voter = NodeId([9; 20]);
     let mut rules = SafetyRules::default();
 
-    assert!(rules.make_vote(&block(1, 0), voter).is_some());
-    assert!(rules.make_vote(&block(1, 0), voter).is_none());
+    assert!(rules
+        .make_vote(Round(1), &block(1, 0), None, voter)
+        .is_some());
+    assert!(rules
+        .make_vote(Round(1), &block(1, 0), None, voter)
+        .is_none());
 
-    rules.observe_qc_round(Round(5));
-    assert!(rules.make_vote(&block(7, 4), voter).is_none());
-    assert!(rules.make_vote(&block(7, 5), voter).is_some());
+    rules.observe_certified(&block(6, 5));
+    assert!(rules.is_below_lock(&block(7, 4)));
+    assert!(rules
+        .make_vote(Round(7), &block(7, 4), None, voter)
+        .is_some());
 }

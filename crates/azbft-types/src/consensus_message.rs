@@ -1,4 +1,4 @@
-use crate::{Proposal, Timeout, Vote};
+use crate::{NoEndorsementVote, Proposal, RoundRecovery, Timeout, Vote};
 use borsh::{BorshDeserialize, BorshSerialize};
 
 /// A value paired with its consensus-domain signature bytes.
@@ -21,4 +21,6 @@ pub enum ConsensusMessage {
     Proposal(Signed<Proposal>),
     Vote(Signed<Vote>),
     Timeout(Signed<Timeout>),
+    RoundRecovery(Signed<RoundRecovery>),
+    NoEndorsement(Signed<NoEndorsementVote>),
 }

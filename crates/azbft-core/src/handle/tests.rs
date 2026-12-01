@@ -1,6 +1,8 @@
 use super::*;
 use crate::command::Command;
+use crate::command::SafetySnapshot;
 use crate::state::{ConsensusCore, Signer, SigningBlocked};
+use azbft_crypto::aggregator::verify_timeout_cert;
 use azbft_crypto::test_keys::TestValidator;
 
 /// The genesis hash every test core binds into its signatures.
@@ -24,7 +26,7 @@ impl Kp {
     }
     fn sign(&self, d: Domain, msg: &[u8]) -> Vec<u8> {
         match d {
-            Domain::Vote | Domain::Timeout => self.0.sign_bls(d, msg),
+            Domain::Vote | Domain::Timeout | Domain::NoEndorsement => self.0.sign_bls(d, msg),
             _ => self.0.secp.sign(d, msg),
         }
     }
@@ -113,9 +115,16 @@ fn timeout_msg(epoch: u64, round: Round, high_qc: QuorumCert, sender: NodeId) ->
             high_qc_round: high_qc.round,
             high_tip_round: Round(0),
         },
-        high_qc,
+        high_extend: HighExtend::Qc(high_qc),
+        tip_vote: None,
         sender,
     }
+}
+
+/// A fresh proposal of `block` at its own round, its tip not yet signed (see
+/// [`sign_proposal`]).
+fn prop_of(block: Block, last_round_tc: Option<TimeoutCert>) -> Proposal {
+    Proposal::fresh(block, Vec::new(), None, last_round_tc)
 }
 
 /// A timeout certificate for `(epoch, round)` signed by the first `take`
@@ -140,7 +149,14 @@ fn tc_from(
             )
         })
         .collect();
-    aggregate_timeout_cert(vset, epoch, round, &entries, high_qc.clone()).expect("tc")
+    aggregate_timeout_cert(
+        vset,
+        epoch,
+        round,
+        &entries,
+        HighExtend::Qc(high_qc.clone()),
+    )
+    .expect("tc")
 }
 
 /// Aggregate `(signer, sig)` pairs over `vset` into a QC aggregate.
@@ -336,12 +352,27 @@ fn block_round1(leader: NodeId, payload: &[u8]) -> Block {
 }
 
 /// Sign a proposal as its author (Domain::Proposal over borsh(proposal)).
+/// Sign a proposal as `author`. A fresh proposal's unsigned tip is signed by
+/// `author` too, and a fresh block justified by a TC whose highest extension is
+/// a QC gets that TC as its no-tip certificate.
 fn sign_proposal(author: &Kp, prop: &Proposal) -> Signed<Proposal> {
-    let sig = author.sign(Domain::Proposal, &proposal_signing_bytes(&CHAIN, prop));
-    Signed {
-        inner: prop.clone(),
-        sig,
+    let mut prop = prop.clone();
+    let block = prop.tip.block.clone();
+    if prop.tip.author_sig.is_empty() {
+        prop.tip.author_sig = author.sign(
+            Domain::Tip,
+            &tip_signing_bytes(&CHAIN, block.epoch, &block.id()),
+        );
     }
+    if prop.tip.fresh.is_none() && block.round.0 != block.parent_qc.round.0 + 1 {
+        prop.tip.fresh = prop
+            .last_round_tc
+            .as_ref()
+            .and_then(TimeoutCert::to_no_tip)
+            .map(FreshCert::NoTip);
+    }
+    let sig = author.sign(Domain::Proposal, &proposal_signing_bytes(&CHAIN, &prop));
+    Signed { inner: prop, sig }
 }
 
 /// Sign a vote as its voter (Domain::Vote over vote_digest(block_id, round)).
@@ -380,10 +411,7 @@ fn proposal_makes_replica_vote_to_next_leader_and_sets_timer() {
 
     // Leader proposes a round-1 block extending genesis.
     let b = block_round1(leader1, b"payload-1");
-    let prop = Proposal {
-        block: b.clone(),
-        last_round_tc: None,
-    };
+    let prop = prop_of(b.clone(), None);
     let signed = sign_proposal(kp_of(&kps, leader1), &prop);
 
     let out = core.handle(Event::Proposal(signed), 0);
@@ -436,13 +464,7 @@ fn round_relabelled_parent_qc_is_not_voted() {
         reconfig: None,
     };
     let out6 = core6.handle(
-        Event::Proposal(sign_proposal(
-            kp_of(&kps, l6),
-            &Proposal {
-                block: b6,
-                last_round_tc: None,
-            },
-        )),
+        Event::Proposal(sign_proposal(kp_of(&kps, l6), &prop_of(b6, None))),
         0,
     );
     assert!(
@@ -474,13 +496,7 @@ fn round_relabelled_parent_qc_is_not_voted() {
         reconfig: None,
     };
     let out101 = core101.handle(
-        Event::Proposal(sign_proposal(
-            kp_of(&kps, l101),
-            &Proposal {
-                block: b101,
-                last_round_tc: None,
-            },
-        )),
+        Event::Proposal(sign_proposal(kp_of(&kps, l101), &prop_of(b101, None))),
         0,
     );
     assert!(
@@ -526,13 +542,7 @@ fn nonconsecutive_round_needs_valid_tc() {
     let mut core1 = core_as(&vset, me10);
     core1.tree.insert(x.clone());
     let out1 = core1.handle(
-        Event::Proposal(sign_proposal(
-            kp_of(&kps, l10),
-            &Proposal {
-                block: b10.clone(),
-                last_round_tc: None,
-            },
-        )),
+        Event::Proposal(sign_proposal(kp_of(&kps, l10), &prop_of(b10.clone(), None))),
         0,
     );
     assert!(
@@ -548,10 +558,7 @@ fn nonconsecutive_round_needs_valid_tc() {
     let out2 = core2.handle(
         Event::Proposal(sign_proposal(
             kp_of(&kps, l10),
-            &Proposal {
-                block: b10,
-                last_round_tc: Some(valid_tc.clone()),
-            },
+            &prop_of(b10, Some(valid_tc.clone())),
         )),
         0,
     );
@@ -565,14 +572,14 @@ fn nonconsecutive_round_needs_valid_tc() {
     // other than the TC's own high-QC. Before the parent-binding guard this
     // was voted and could finalize a sibling after a view change.
     let mut mismatched_tc = valid_tc.clone();
-    mismatched_tc.high_qc = QuorumCert::genesis();
+    mismatched_tc.high_extend = HighExtend::Qc(QuorumCert::genesis());
     let mut core3 = core_as(&vset, me10);
     core3.tree.insert(x);
     let out3 = core3.handle(
         Event::Proposal(sign_proposal(
             kp_of(&kps, l10),
-            &Proposal {
-                block: Block {
+            &prop_of(
+                Block {
                     header_version: BLOCK_HEADER_VERSION_V2,
                     height: 2,
                     timestamp_ms: 2,
@@ -583,8 +590,8 @@ fn nonconsecutive_round_needs_valid_tc() {
                     author: l10,
                     reconfig: None,
                 },
-                last_round_tc: Some(mismatched_tc),
-            },
+                Some(mismatched_tc),
+            ),
         )),
         0,
     );
@@ -623,13 +630,7 @@ fn nonconsecutive_round_with_subquorum_tc_is_not_voted() {
     };
     let mut core = core_as(&vset, me10);
     let out = core.handle(
-        Event::Proposal(sign_proposal(
-            kp_of(&kps, l10),
-            &Proposal {
-                block: b10,
-                last_round_tc: Some(bad_tc),
-            },
-        )),
+        Event::Proposal(sign_proposal(kp_of(&kps, l10), &prop_of(b10, Some(bad_tc)))),
         0,
     );
     assert!(
@@ -676,10 +677,7 @@ fn cross_epoch_tc_replay_is_rejected() {
     let out = core.handle(
         Event::Proposal(sign_proposal(
             kp_of(&kps, l10),
-            &Proposal {
-                block: block_epoch1(),
-                last_round_tc: Some(tc_for_epoch(0)),
-            },
+            &prop_of(block_epoch1(), Some(tc_for_epoch(0))),
         )),
         0,
     );
@@ -695,10 +693,7 @@ fn cross_epoch_tc_replay_is_rejected() {
     let out2 = core2.handle(
         Event::Proposal(sign_proposal(
             kp_of(&kps, l10),
-            &Proposal {
-                block: block_epoch1(),
-                last_round_tc: Some(tc_for_epoch(1)),
-            },
+            &prop_of(block_epoch1(), Some(tc_for_epoch(1))),
         )),
         0,
     );
@@ -717,10 +712,7 @@ fn proposal_with_bad_author_sig_is_ignored() {
     let mut core = core_as(&vset, me_idx);
 
     let b = block_round1(leader1, b"payload-1");
-    let prop = Proposal {
-        block: b,
-        last_round_tc: None,
-    };
+    let prop = prop_of(b, None);
     // Signed by the WRONG key (a non-leader), so author verification fails.
     let wrong = kp_of(&kps, vset.leader(Round(2)));
     let signed = sign_proposal(wrong, &prop);
@@ -817,7 +809,7 @@ fn leader_start_requests_payload_then_payload_ready_broadcasts_proposal() {
     let broadcast = out.iter().any(|c| {
         matches!(c,
             Command::Broadcast(ConsensusMessage::Proposal(sp))
-                if sp.inner.block.round == Round(1) && sp.inner.block.author == leader1
+                if sp.inner.tip.block.round == Round(1) && sp.inner.tip.block.author == leader1
         )
     });
     assert!(
@@ -836,7 +828,7 @@ fn payload_ready_for_non_leader_is_ignored() {
 
     let out = core.handle(
         Event::PayloadReady {
-            context: ProposalBuildContext {
+            context: crate::command::ProposalBuildContext {
                 epoch: 0,
                 round: Round(1),
                 parent: QuorumCert::genesis(),
@@ -1150,10 +1142,7 @@ fn local_timeout_blocks_a_same_round_vote() {
     let mut core = core_as(&vset, me_idx);
 
     let _ = core.handle(Event::LocalTimeout(Round(1)), 0);
-    let proposal = Proposal {
-        block: block_round1(leader, b"late-round-1"),
-        last_round_tc: None,
-    };
+    let proposal = prop_of(block_round1(leader, b"late-round-1"), None);
     let out = core.handle(
         Event::Proposal(sign_proposal(kp_of(&kps, leader), &proposal)),
         0,
@@ -1203,10 +1192,7 @@ fn proposal_from_wrong_epoch_is_dropped() {
     let li = kps.iter().position(|k| k.node_id() == leader).unwrap();
     let mut b = block_round1(leader, b"x");
     b.epoch = 1; // wrong epoch (core is epoch 0)
-    let prop = Proposal {
-        block: b,
-        last_round_tc: None,
-    };
+    let prop = prop_of(b, None);
     let sig = kps[li].sign(Domain::Proposal, &proposal_signing_bytes(&CHAIN, &prop));
     let cmds = core.handle(Event::Proposal(Signed { inner: prop, sig }), 0);
     assert!(
@@ -1264,10 +1250,7 @@ fn epoch_ending_rejects_ordinary_blocks_past_plus_one() {
         &QuorumCert::genesis(),
         tc2_sigs_take,
     );
-    let prop = Proposal {
-        block: b3,
-        last_round_tc: Some(tc2),
-    };
+    let prop = prop_of(b3, Some(tc2));
     let sig = kps[l3i].sign(Domain::Proposal, &proposal_signing_bytes(&CHAIN, &prop));
     let cmds = core.handle(Event::Proposal(Signed { inner: prop, sig }), 0);
     assert!(
@@ -1303,8 +1286,8 @@ fn epoch_ending_votes_for_the_exact_locked_retry_after_timeout() {
 
     let leader3 = vset.leader(Round(3));
     let tc2_sigs_take = 3;
-    let proposal = Proposal {
-        block: Block {
+    let proposal = prop_of(
+        Block {
             header_version: BLOCK_HEADER_VERSION_V2,
             height: 1,
             timestamp_ms: 1,
@@ -1315,7 +1298,7 @@ fn epoch_ending_votes_for_the_exact_locked_retry_after_timeout() {
             author: leader3,
             reconfig: Some(locked),
         },
-        last_round_tc: Some(tc_from(
+        Some(tc_from(
             &kps,
             &vset,
             0,
@@ -1323,7 +1306,7 @@ fn epoch_ending_votes_for_the_exact_locked_retry_after_timeout() {
             &QuorumCert::genesis(),
             tc2_sigs_take,
         )),
-    };
+    );
     let commands = core.handle(
         Event::Proposal(sign_proposal(kp_of(&kps, leader3), &proposal)),
         0,
@@ -1363,7 +1346,7 @@ fn timed_out_boundary_retry_produces_an_existing_wire_epoch_change_cert() {
 
     // R1: the first transition attempt obtains a QC.
     let first = make_reconfig_proposal(&kps, &vset, locked.clone(), b"first-boundary");
-    let first_block = first.inner.block.clone();
+    let first_block = first.inner.tip.block.clone();
     let first_delivery = core.handle(Event::Proposal(first), 1);
     assert!(first_delivery
         .iter()
@@ -1378,8 +1361,8 @@ fn timed_out_boundary_retry_produces_an_existing_wire_epoch_change_cert() {
     // the exact same locked transition rather than an ordinary old-epoch block.
     let _ = core.handle(Event::LocalTimeout(Round(2)), 2);
     let timeout_signatures_take = 3;
-    let retry = Proposal {
-        block: Block {
+    let retry = prop_of(
+        Block {
             header_version: BLOCK_HEADER_VERSION_V2,
             height: 2,
             timestamp_ms: 2,
@@ -1390,7 +1373,7 @@ fn timed_out_boundary_retry_produces_an_existing_wire_epoch_change_cert() {
             author: vset.leader(Round(3)),
             reconfig: Some(locked.clone()),
         },
-        last_round_tc: Some(tc_from(
+        Some(tc_from(
             &kps,
             &vset,
             0,
@@ -1398,10 +1381,10 @@ fn timed_out_boundary_retry_produces_an_existing_wire_epoch_change_cert() {
             &first_qc,
             timeout_signatures_take,
         )),
-    };
-    let retry_block = retry.block.clone();
+    );
+    let retry_block = retry.tip.block.clone();
     let retry_delivery = core.handle(
-        Event::Proposal(sign_proposal(kp_of(&kps, retry.block.author), &retry)),
+        Event::Proposal(sign_proposal(kp_of(&kps, retry.tip.block.author), &retry)),
         2,
     );
     assert!(retry_delivery
@@ -1415,8 +1398,8 @@ fn timed_out_boundary_retry_produces_an_existing_wire_epoch_change_cert() {
     // R4 is the adjacent commit vehicle for the retry. QC(R4) commits R3
     // through the unchanged two-chain rule. The original R1 transition is
     // an ancestor in the same commit batch, while R3 supplies an exact ECC.
-    let child = Proposal {
-        block: Block {
+    let child = prop_of(
+        Block {
             header_version: BLOCK_HEADER_VERSION_V2,
             height: 3,
             timestamp_ms: 3,
@@ -1427,11 +1410,11 @@ fn timed_out_boundary_retry_produces_an_existing_wire_epoch_change_cert() {
             author: vset.leader(Round(4)),
             reconfig: Some(locked),
         },
-        last_round_tc: None,
-    };
-    let child_block = child.block.clone();
+        None,
+    );
+    let child_block = child.tip.block.clone();
     let child_delivery = core.handle(
-        Event::Proposal(sign_proposal(kp_of(&kps, child.block.author), &child)),
+        Event::Proposal(sign_proposal(kp_of(&kps, child.tip.block.author), &child)),
         3,
     );
     assert!(child_delivery
@@ -1528,7 +1511,7 @@ fn first_proposal_carries_staged_reconfig() {
     let carried = out.iter().any(|c| {
         matches!(c,
             Command::Broadcast(ConsensusMessage::Proposal(sp))
-                if sp.inner.block.reconfig.as_ref().map(|r| &r.next_set) == Some(&next))
+                if sp.inner.tip.block.reconfig.as_ref().map(|r| &r.next_set) == Some(&next))
     });
     assert!(
         carried,
@@ -1564,7 +1547,7 @@ fn uncertified_reconfig_proposal_keeps_pending_request_retryable() {
         .iter()
         .find_map(|command| match command {
             Command::Broadcast(ConsensusMessage::Proposal(proposal))
-                if proposal.inner.block.reconfig.is_some() =>
+                if proposal.inner.tip.block.reconfig.is_some() =>
             {
                 Some(proposal.clone())
             }
@@ -1592,22 +1575,21 @@ fn uncertified_reconfig_proposal_keeps_pending_request_retryable() {
         "an unconfirmed proposal must leave the request available for retry"
     );
 
+    // One proposal per round: a second payload for round 1 is not proposed,
+    // and the request stays staged for the next round this node leads.
     let retry = handle_payload_ready(&mut core, Round(1), b"retry-attempt".to_vec(), 0);
     assert!(
-        retry.iter().any(|command| {
-            matches!(
-                command,
-                Command::Broadcast(ConsensusMessage::Proposal(proposal))
-                    if proposal
-                        .inner
-                        .block
-                        .reconfig
-                        .as_ref()
-                        .map(|reconfig| &reconfig.next_set)
-                        == Some(&next)
-            )
-        }),
-        "the retained request must be available to a later proposal: {retry:?}"
+        !retry
+            .iter()
+            .any(|command| matches!(command, Command::Broadcast(ConsensusMessage::Proposal(_)))),
+        "a leader proposes once per round: {retry:?}"
+    );
+    assert_eq!(
+        core.pending_reconfig
+            .as_ref()
+            .map(|reconfig| &reconfig.next_set),
+        Some(&next),
+        "the retained request must be available to a later proposal"
     );
 }
 
@@ -1633,7 +1615,7 @@ fn only_certified_reconfig_sets_ending_guard_and_clears_pending() {
         jail: None,
     };
     let proposal = make_reconfig_proposal(&kps, &vset, reconfig, b"certify-me");
-    let reconfig_block = proposal.inner.block.clone();
+    let reconfig_block = proposal.inner.tip.block.clone();
 
     let _ = core.handle(Event::RequestReconfig(next, signature), 0);
     let delivered = core.handle(Event::Proposal(proposal), 0);
@@ -1693,7 +1675,7 @@ fn leader_reemits_locked_reconfig_once_epoch_is_ending() {
     let out = handle_payload_ready(&mut core, Round(1), b"p".to_vec(), 0);
     let carried = out.iter().any(|c| {
         matches!(c,
-            Command::Broadcast(ConsensusMessage::Proposal(sp)) if sp.inner.block.reconfig.is_some())
+            Command::Broadcast(ConsensusMessage::Proposal(sp)) if sp.inner.tip.block.reconfig.is_some())
     });
     assert!(
         carried,
@@ -1832,16 +1814,30 @@ fn live_ancestry_is_authenticated_atomic_and_does_not_advance_consensus() {
         .import_live_ancestors(&[bad_anchor], &signed_bad_anchor)
         .is_err());
     assert!(!core.contains_block(&bad_anchor_id));
+    // A parent certificate below its block's own round is refused.
     let mut wrong_anchor_round = second.clone();
+    wrong_anchor_round.height = 3;
+    wrong_anchor_round.timestamp_ms = 3;
     wrong_anchor_round.round = Round(4);
     wrong_anchor_round.author = vset.leader(Round(4));
-    wrong_anchor_round.parent_qc = qc_over(first.id(), Round(2), &keys);
+    wrong_anchor_round.parent_qc = qc_over(second.id(), Round(1), &keys);
     let wrong_anchor_id = wrong_anchor_round.id();
     let signed_wrong_anchor = qc_over(wrong_anchor_id, Round(4), &keys);
     assert!(core
         .import_live_ancestors(&[wrong_anchor_round], &signed_wrong_anchor)
         .is_err());
     assert!(!core.contains_block(&wrong_anchor_id));
+    // A parent certified above its own round (re-proposed) is accepted.
+    let mut reproposed_anchor = second.clone();
+    reproposed_anchor.round = Round(4);
+    reproposed_anchor.author = vset.leader(Round(4));
+    reproposed_anchor.parent_qc = qc_over(first.id(), Round(2), &keys);
+    reproposed_anchor.payload_hash = blake3_id(&b"over-a-reproposal".to_vec());
+    let reproposed_anchor_id = reproposed_anchor.id();
+    let signed_reproposed = qc_over(reproposed_anchor_id, Round(5), &keys);
+    core.import_live_ancestors(&[reproposed_anchor], &signed_reproposed)
+        .expect("a block re-proposed and certified in a later round");
+    assert!(core.contains_block(&reproposed_anchor_id));
     core.import_live_ancestors(&[first.clone(), second.clone()], &certificate)
         .unwrap();
     assert_eq!(core.tree.last_committed_round(), 0);
@@ -2101,14 +2097,12 @@ fn sync_apply_rejects_wrong_epoch_blocks() {
 
 // ---- Crash safety: SafetySnapshot + Command::Persist prepend + restore ----
 
-use crate::command::SafetySnapshot;
-
 /// Build a core with the given identity, optionally restoring safety state.
 /// `me_idx` selects the validator (seeds `1..=4`, so seed `1 + me_idx`).
 fn core_restored(
     vset: &ValidatorSet,
     me_idx: usize,
-    restored: Option<(Round, Round)>,
+    restored: Option<SafetySnapshot>,
 ) -> ConsensusCore {
     let signer = TestSigner(Kp::from_seed(1 + me_idx as u64));
     let operator_pk = Kp::from_seed(999_999).pubkey_bytes();
@@ -2118,9 +2112,24 @@ fn core_restored(
         vset.clone(),
         100,
         Box::new(signer),
-        restored,
+        restored.as_ref(),
         operator_pk,
     )
+}
+
+/// A restored snapshot with `last_voted_round` and a high QC of round
+/// `qc_round` (an unverified stand-in: only its rank is read at
+/// construction; its certificate is restored separately).
+fn watermarks(last_voted_round: Round, qc_round: Round) -> SafetySnapshot {
+    SafetySnapshot {
+        last_voted_round,
+        high_qc: QuorumCert {
+            block_id: Hash([0xee; 32]),
+            round: qc_round,
+            agg: BlsAgg::empty(),
+        },
+        ..SafetySnapshot::genesis(0)
+    }
 }
 #[test]
 fn durable_tip_restores_tree_high_qc_and_start_round() {
@@ -2156,7 +2165,7 @@ fn durable_tip_restores_tree_high_qc_and_start_round() {
     let start_round = Round(7);
     let me = vset.leader(start_round);
     let me_idx = kps.iter().position(|kp| kp.node_id() == me).unwrap();
-    let mut core = core_restored(&vset, me_idx, Some((Round(6), Round(4))))
+    let mut core = core_restored(&vset, me_idx, Some(watermarks(Round(6), Round(4))))
         .with_chain_anchor(ChainAnchorV2::from_block(&b4));
 
     core.restore_committed_tip(&cert)
@@ -2171,7 +2180,22 @@ fn durable_tip_restores_tree_high_qc_and_start_round() {
     assert!(commands
         .iter()
         .any(|command| matches!(command, Command::SetTimer(round, _) if *round == start_round)));
-    assert!(commands.iter().any(|command| matches!(
+    // Round 7 does not follow QC5 and no TC for round 6 is held, so no
+    // proposal of round 7 could be justified: the leader does not ask for one.
+    assert!(!commands
+        .iter()
+        .any(|command| matches!(command, Command::CreatePayload { .. })));
+    // Once a TC for round 6 reporting QC5 is held, it does.
+    let mut core = core_restored(&vset, me_idx, Some(watermarks(Round(5), Round(4))))
+        .with_chain_anchor(ChainAnchorV2::from_block(&b4));
+    core.restore_committed_tip(&cert)
+        .expect("valid durable tip");
+    assert_eq!(core.round(), Round(6));
+    let tc6 = tc_from(&kps, &vset, 0, Round(6), &commit_qc, 3);
+    let mut out = Vec::new();
+    core.process_tc(&tc6, &mut out);
+    assert_eq!(core.round(), start_round);
+    assert!(out.iter().any(|command| matches!(
         command,
         Command::CreatePayload { round, parent }
             if *round == start_round && parent == &commit_qc
@@ -2200,7 +2224,7 @@ fn durable_tip_rejects_an_invalid_certificate_without_mutating_core() {
         child: b2,
         commit_qc: bad_qc,
     };
-    let mut core = core_restored(&vset, 0, Some((Round(3), Round(1))))
+    let mut core = core_restored(&vset, 0, Some(watermarks(Round(3), Round(1))))
         .with_chain_anchor(ChainAnchorV2::from_block(&b1));
 
     assert!(core.restore_committed_tip(&cert).is_err());
@@ -2212,7 +2236,7 @@ fn durable_tip_rejects_an_invalid_certificate_without_mutating_core() {
 /// Extract the `SafetySnapshot` from a `Command::Persist` in a batch (if any).
 fn persist_snapshot(cmds: &[Command]) -> Option<SafetySnapshot> {
     cmds.iter().find_map(|c| match c {
-        Command::Persist(snap) => Some(snap.clone()),
+        Command::Persist(snap) => Some((**snap).clone()),
         _ => None,
     })
 }
@@ -2238,10 +2262,7 @@ fn prepend_persist_iff_safety_changed() {
     let mut core = core_restored(&vset, me_idx, None);
 
     let b = block_round1(leader1, b"payload-1");
-    let prop = Proposal {
-        block: b.clone(),
-        last_round_tc: None,
-    };
+    let prop = prop_of(b.clone(), None);
     let signed = sign_proposal(kp_of(&kps, leader1), &prop);
 
     let out = core.handle(Event::Proposal(signed), 0);
@@ -2255,7 +2276,11 @@ fn prepend_persist_iff_safety_changed() {
                 "prepended snapshot must record the round just voted"
             );
             assert_eq!(snap.epoch, 0);
-            assert_eq!(snap.preferred_round, Round(0));
+            assert_eq!(
+                snap.high_tip.as_ref().map(Tip::id),
+                Some(b.id()),
+                "the record carries the tip the vote made this node's high tip"
+            );
         }
         other => panic!("cmds[0] must be Command::Persist; got {other:?}"),
     }
@@ -2346,10 +2371,7 @@ fn persist_then_vote_precedes_coemitted_commit() {
     core.tree_insert_for_test(b1.clone());
     core.tree_insert_for_test(b2);
 
-    let proposal = Proposal {
-        block: b3,
-        last_round_tc: None,
-    };
+    let proposal = prop_of(b3, None);
     let out = core.handle(
         Event::Proposal(sign_proposal(kp_of(&kps, leader3), &proposal)),
         0,
@@ -2396,10 +2418,7 @@ fn no_double_vote_after_restore() {
         .expect("a non-leader exists");
 
     let b = block_round1(leader1, b"payload-1");
-    let prop = Proposal {
-        block: b.clone(),
-        last_round_tc: None,
-    };
+    let prop = prop_of(b.clone(), None);
 
     // Core 1 votes for Proposal@R(1); capture the persisted snapshot.
     let mut core1 = core_restored(&vset, me_idx, None);
@@ -2411,11 +2430,10 @@ fn no_double_vote_after_restore() {
     assert_eq!(snap.last_voted_round, Round(1));
 
     // Core 2 restored from that snapshot: same identity, last_voted = R(1).
-    let mut core2 = core_restored(
-        &vset,
-        me_idx,
-        Some((snap.last_voted_round, snap.preferred_round)),
-    );
+    let mut core2 = core_restored(&vset, me_idx, Some(snap.clone()));
+    core2
+        .restore_safety_certificates(&snap.high_qc, None, snap.high_tip.as_ref())
+        .expect("restored certificates");
     let out2 = core2.handle(
         Event::Proposal(sign_proposal(kp_of(&kps, leader1), &prop)),
         0,
@@ -2440,18 +2458,14 @@ fn no_double_vote_after_restore() {
     );
 }
 
-/// A2 — cross-crash no-lock-break: a core whose `preferred_round` was raised
-/// to P (via processing a QC), then restored from that snapshot, refuses to
-/// vote for a proposal whose `parent_qc.round < P` (rule ② lock).
+/// Cross-crash rank: a core that persisted a high QC, restored from that
+/// snapshot, signs nothing until the certificate is restored, and then reports
+/// at least that rank in its timeouts.
 #[test]
-fn no_lock_break_after_restore() {
+fn a_restored_core_reports_at_least_its_persisted_rank() {
     let (kps, vset) = validators();
-    // Collector = leader(2), so feeding round-1 votes forms QC(b1) and runs
-    // process_qc. To get a non-trivial lock we drive a 2-block chain via
-    // SyncApply: processing QC(b2) raises the lock to its certified round 2.
     let me_idx = 0usize;
     let mut core = core_restored(&vset, me_idx, None);
-
     let b1 = Block {
         header_version: BLOCK_HEADER_VERSION_V2,
         height: 1,
@@ -2478,35 +2492,39 @@ fn no_lock_break_after_restore() {
     let out = core.handle(
         Event::SyncApply {
             blocks: vec![b1.clone(), b2.clone()],
-            commit_qc: qc_b2,
+            commit_qc: qc_b2.clone(),
         },
         0,
     );
-    // The lock raise (preferred_round 0 -> 2) is a safety change, so the
-    // batch is prepended with a Persist carrying preferred_round = P = 2.
-    let snap = persist_snapshot(&out).expect("lock raise must persist a snapshot");
-    let p = snap.preferred_round;
-    assert_eq!(p, Round(2), "preferred_round should have risen to 2");
+    let snap = persist_snapshot(&out).expect("a new high QC is persisted");
+    assert_eq!(snap.high_qc, qc_b2);
+    assert_eq!(snap.high_qc_block, Some(b2.clone()));
+    assert_eq!(snap.rank(), Rank::Qc(Round(2)));
 
-    // Restore a core from `Some((_, P))`: last_voted fresh (0), preferred = P.
-    // Feed a proposal whose parent_qc.round (0) < P (2): rule ② must block it.
-    // Author it at the valid consecutive round 1 (> last_voted 0) so rule ①
-    // and the round-proof are NOT the blockers.
-    let mut restored = core_restored(&vset, me_idx, Some((Round(0), p)));
-    let leader1 = vset.leader(Round(1));
-    let b3 = block_round1(leader1, b"l3"); // parent_qc.round = 0 < P = 2
-    let prop3 = Proposal {
-        block: b3,
-        last_round_tc: None,
-    };
-    let out3 = restored.handle(
-        Event::Proposal(sign_proposal(kp_of(&kps, leader1), &prop3)),
-        0,
-    );
-    assert!(
-        !has_vote(&out3),
-        "restored core (preferred=P) must NOT vote for parent_qc.round < P; got {out3:?}"
-    );
+    // Restored from the snapshot but without its certificates: nothing signed.
+    let mut restored = core_restored(&vset, me_idx, Some(snap.clone()));
+    assert!(restored.certificates_missing());
+    let round = restored.round();
+    let out = restored.handle(Event::LocalTimeout(round), 0);
+    assert!(!out.iter().any(|c| matches!(
+        c,
+        Command::Broadcast(_) | Command::Send(..) | Command::Persist(_)
+    )));
+
+    // With them restored, its timeout reports QC2.
+    let mut restored = core_restored(&vset, me_idx, Some(snap.clone()));
+    restored
+        .restore_safety_certificates(&snap.high_qc, snap.high_qc_block.as_ref(), None)
+        .expect("certificates");
+    assert!(!restored.certificates_missing());
+    let round = restored.round();
+    assert_eq!(round, Round(3));
+    let out = restored.handle(Event::LocalTimeout(round), 0);
+    let reported = out.iter().find_map(|c| match c {
+        Command::Broadcast(ConsensusMessage::Timeout(t)) => Some(t.inner.info.rank()),
+        _ => None,
+    });
+    assert_eq!(reported, Some(Rank::Qc(Round(2))));
 }
 
 // ---- equivocation detection: equivocation detection in on_vote ----
@@ -2828,10 +2846,7 @@ fn forged_evidence_removal_not_voted() {
         author: leader1,
         reconfig: Some(forged_rc),
     };
-    let prop = Proposal {
-        block: b,
-        last_round_tc: None,
-    };
+    let prop = prop_of(b, None);
     // Sign with the real leader key so the author-signature check passes.
     let signed = sign_proposal(kp_of(&kps, leader1), &prop);
     let out = core.handle(Event::Proposal(signed), 0);
@@ -2882,10 +2897,7 @@ fn valid_evidence_removal_voted() {
         author: leader1,
         reconfig: Some(valid_rc),
     };
-    let prop = Proposal {
-        block: b,
-        last_round_tc: None,
-    };
+    let prop = prop_of(b, None);
     // Sign with the real leader key so the author-signature check passes.
     let signed = sign_proposal(kp_of(&kps, leader1), &prop);
     let out = core.handle(Event::Proposal(signed), 0);
@@ -3018,10 +3030,7 @@ fn make_reconfig_proposal(
         author: leader1,
         reconfig: Some(rc),
     };
-    let prop = Proposal {
-        block: b,
-        last_round_tc: None,
-    };
+    let prop = prop_of(b, None);
     sign_proposal(kp_of(kps, leader1), &prop)
 }
 
@@ -3169,7 +3178,7 @@ fn a_staged_execution_set_rides_on_the_next_proposal() {
         let out = handle_payload_ready(&mut core, Round(1), b"p".to_vec(), 0);
         out.iter().find_map(|c| match c {
             Command::Broadcast(ConsensusMessage::Proposal(sp)) => {
-                Some(sp.inner.block.reconfig.clone())
+                Some(sp.inner.tip.block.reconfig.clone())
             }
             _ => None,
         })
@@ -3201,7 +3210,7 @@ fn a_staged_operator_request_is_dropped_from_the_handover() {
         let out = handle_payload_ready(&mut core, Round(1), b"p".to_vec(), 0);
         let block = out.iter().find_map(|c| match c {
             Command::Broadcast(ConsensusMessage::Proposal(sp)) => {
-                Some(sp.inner.block.reconfig.clone())
+                Some(sp.inner.tip.block.reconfig.clone())
             }
             _ => None,
         });
@@ -3256,7 +3265,9 @@ fn a_transition_locked_before_the_handover_can_still_end() {
     let _ = leader.start();
     let out = handle_payload_ready(&mut leader, Round(1), b"p".to_vec(), 0);
     let carried = out.iter().find_map(|c| match c {
-        Command::Broadcast(ConsensusMessage::Proposal(sp)) => Some(sp.inner.block.reconfig.clone()),
+        Command::Broadcast(ConsensusMessage::Proposal(sp)) => {
+            Some(sp.inner.tip.block.reconfig.clone())
+        }
         _ => None,
     });
     assert_eq!(carried, Some(Some(signed)));
@@ -3446,7 +3457,7 @@ fn boundary_conflict_gate_is_reached_by_proposal_arrival_order() {
     assert_ne!(a, b);
 
     let p1 = make_reconfig_proposal(&kps, &vset, a.clone(), b"conflict-r1");
-    let b1 = p1.inner.block.clone();
+    let b1 = p1.inner.tip.block.clone();
     let out1 = core.handle(Event::Proposal(p1), 1);
     assert!(sent_a_vote(&out1), "R1 must be voted");
     assert_eq!(core.epoch_ending_round, None, "nothing is locked after R1");
@@ -3462,10 +3473,7 @@ fn boundary_conflict_gate_is_reached_by_proposal_arrival_order() {
         author: vset.leader(Round(2)),
         reconfig: Some(b.clone()),
     };
-    let p2 = Proposal {
-        block: blk2.clone(),
-        last_round_tc: None,
-    };
+    let p2 = prop_of(blk2.clone(), None);
     let _ = core.handle(
         Event::Proposal(sign_proposal(kp_of(&kps, blk2.author), &p2)),
         2,
@@ -3489,10 +3497,7 @@ fn boundary_conflict_gate_is_reached_by_proposal_arrival_order() {
         author: vset.leader(Round(3)),
         reconfig: None,
     };
-    let p3 = Proposal {
-        block: blk3.clone(),
-        last_round_tc: None,
-    };
+    let p3 = prop_of(blk3.clone(), None);
     let out3 = core.handle(
         Event::Proposal(sign_proposal(kp_of(&kps, blk3.author), &p3)),
         3,
@@ -3537,7 +3542,7 @@ fn boundary_conflict_gate_is_reached_by_sync_apply() {
     let b = boundary_reconfig(vset.without(&kps[1].node_id()));
 
     let p1 = make_reconfig_proposal(&kps, &vset, a.clone(), b"sync-r1");
-    let b1 = p1.inner.block.clone();
+    let b1 = p1.inner.tip.block.clone();
     let _ = core.handle(Event::Proposal(p1), 1);
     let blk2 = Block {
         header_version: BLOCK_HEADER_VERSION_V2,
@@ -3550,10 +3555,7 @@ fn boundary_conflict_gate_is_reached_by_sync_apply() {
         author: vset.leader(Round(2)),
         reconfig: Some(a.clone()),
     };
-    let p2 = Proposal {
-        block: blk2.clone(),
-        last_round_tc: None,
-    };
+    let p2 = prop_of(blk2.clone(), None);
     let _ = core.handle(
         Event::Proposal(sign_proposal(kp_of(&kps, blk2.author), &p2)),
         2,
@@ -3628,12 +3630,12 @@ fn boundary_commit_batch_drops_a_live_vote() {
     let locked = boundary_reconfig(next);
 
     let r1 = make_reconfig_proposal(&kps, &vset, locked.clone(), b"drop-r1");
-    let r1_block = r1.inner.block.clone();
+    let r1_block = r1.inner.tip.block.clone();
     let _ = core.handle(Event::Proposal(r1), 1);
     let qc1 = qc_over(r1_block.id(), Round(1), &kps);
 
-    let r2 = Proposal {
-        block: Block {
+    let r2 = prop_of(
+        Block {
             header_version: BLOCK_HEADER_VERSION_V2,
             height: 2,
             timestamp_ms: 2,
@@ -3644,17 +3646,17 @@ fn boundary_commit_batch_drops_a_live_vote() {
             author: vset.leader(Round(2)),
             reconfig: Some(locked.clone()),
         },
-        last_round_tc: None,
-    };
-    let r2_block = r2.block.clone();
+        None,
+    );
+    let r2_block = r2.tip.block.clone();
     let _ = core.handle(
-        Event::Proposal(sign_proposal(kp_of(&kps, r2.block.author), &r2)),
+        Event::Proposal(sign_proposal(kp_of(&kps, r2.tip.block.author), &r2)),
         2,
     );
     let qc2 = qc_over(r2_block.id(), Round(2), &kps);
 
-    let r3 = Proposal {
-        block: Block {
+    let r3 = prop_of(
+        Block {
             header_version: BLOCK_HEADER_VERSION_V2,
             height: 3,
             timestamp_ms: 3,
@@ -3665,10 +3667,10 @@ fn boundary_commit_batch_drops_a_live_vote() {
             author: vset.leader(Round(3)),
             reconfig: Some(locked),
         },
-        last_round_tc: None,
-    };
+        None,
+    );
     let commands = core.handle(
-        Event::Proposal(sign_proposal(kp_of(&kps, r3.block.author), &r3)),
+        Event::Proposal(sign_proposal(kp_of(&kps, r3.tip.block.author), &r3)),
         3,
     );
 
@@ -3704,7 +3706,7 @@ fn late_operator_request_cannot_replace_the_certified_lock() {
 
     // Certify A: R1 carries it, R2 re-emits it and its QC(R1) locks us.
     let p1 = make_reconfig_proposal(&kps, &vset, a.clone(), b"late-r1");
-    let b1 = p1.inner.block.clone();
+    let b1 = p1.inner.tip.block.clone();
     let _ = core.handle(Event::Proposal(p1), 1);
     let blk2 = Block {
         header_version: BLOCK_HEADER_VERSION_V2,
@@ -3717,10 +3719,7 @@ fn late_operator_request_cannot_replace_the_certified_lock() {
         author: vset.leader(Round(2)),
         reconfig: Some(a.clone()),
     };
-    let p2 = Proposal {
-        block: blk2.clone(),
-        last_round_tc: None,
-    };
+    let p2 = prop_of(blk2.clone(), None);
     let _ = core.handle(
         Event::Proposal(sign_proposal(kp_of(&kps, blk2.author), &p2)),
         2,
@@ -3756,10 +3755,7 @@ fn late_operator_request_cannot_replace_the_certified_lock() {
         author: vset.leader(Round(3)),
         reconfig: Some(a.clone()),
     };
-    let p3 = Proposal {
-        block: retry.clone(),
-        last_round_tc: None,
-    };
+    let p3 = prop_of(retry.clone(), None);
     let retry_id = retry.id();
     let out = core.handle(
         Event::Proposal(sign_proposal(kp_of(&kps, retry.author), &p3)),
@@ -3921,13 +3917,7 @@ fn vote_goes_to_the_block_author_and_the_next_leader() {
     let mut core = core_as(&vset, me_idx);
     let b = block_round1(leader1, b"payload-1");
     let out = core.handle(
-        Event::Proposal(sign_proposal(
-            kp_of(&kps, leader1),
-            &Proposal {
-                block: b,
-                last_round_tc: None,
-            },
-        )),
+        Event::Proposal(sign_proposal(kp_of(&kps, leader1), &prop_of(b, None))),
         0,
     );
     let mut targets = vote_targets(&out);
@@ -4016,13 +4006,7 @@ fn skip_absent_round_belongs_to_the_next_present_member() {
         core.tree_insert_for_test(b2.clone());
         let b3 = round3_block(&kps, &b2, author, absent);
         core.handle(
-            Event::Proposal(sign_proposal(
-                kp_of(&kps, author),
-                &Proposal {
-                    block: b3,
-                    last_round_tc: None,
-                },
-            )),
+            Event::Proposal(sign_proposal(kp_of(&kps, author), &prop_of(b3, None))),
             0,
         )
     };
@@ -4059,10 +4043,7 @@ fn skip_leader_collects_the_votes_and_builds_the_round() {
     let out = voter.handle(
         Event::Proposal(sign_proposal(
             kp_of(&kps, b2.author),
-            &Proposal {
-                block: b2.clone(),
-                last_round_tc: None,
-            },
+            &prop_of(b2.clone(), None),
         )),
         0,
     );
@@ -4169,10 +4150,7 @@ fn parent_present_proposal_from_the_parent_author_is_voted() {
         core.handle(
             Event::Proposal(sign_proposal(
                 kp_of(&kps, author),
-                &Proposal {
-                    block: round4_block(&kps, &b3, author),
-                    last_round_tc: None,
-                },
+                &prop_of(round4_block(&kps, &b3, author), None),
             )),
             0,
         )
@@ -4212,13 +4190,7 @@ fn parent_present_routes_the_vote_to_the_parent_author() {
         voter.tree_insert_for_test(b1.clone());
         voter.tree_insert_for_test(b2.clone());
         let out = voter.handle(
-            Event::Proposal(sign_proposal(
-                kp_of(&kps, late),
-                &Proposal {
-                    block: b3.clone(),
-                    last_round_tc: None,
-                },
-            )),
+            Event::Proposal(sign_proposal(kp_of(&kps, late), &prop_of(b3.clone(), None))),
             0,
         );
         vote_targets(&out)
@@ -4341,10 +4313,7 @@ fn committed_prefix() -> CommittedPrefix {
         let _ = replica.handle(
             Event::Proposal(sign_proposal(
                 kp_of(&kps, b.author),
-                &Proposal {
-                    block: (*b).clone(),
-                    last_round_tc: None,
-                },
+                &prop_of((*b).clone(), None),
             )),
             100,
         );
@@ -4387,10 +4356,7 @@ fn round5_proposal(
     };
     let signed = sign_proposal(
         kp_of(&p.kps, block.author),
-        &Proposal {
-            block: block.clone(),
-            last_round_tc: Some(tc),
-        },
+        &prop_of(block.clone(), Some(tc)),
     );
     (block, signed)
 }
@@ -4416,7 +4382,7 @@ fn tc_justified_proposal_must_extend_the_certified_high_qc() {
 
     // (1) Relabelling the certificate with the lower QC1 does not verify.
     let mut lower_label = honest_tc.clone();
-    lower_label.high_qc = p.qc1.clone();
+    lower_label.high_extend = HighExtend::Qc(p.qc1.clone());
     let (sibling, proposal) = round5_proposal(&p, &p.qc1, lower_label);
     let mut replica = committed_prefix().replica;
     let out = replica.handle(Event::Proposal(proposal), 100);
@@ -4425,7 +4391,7 @@ fn tc_justified_proposal_must_extend_the_certified_high_qc() {
     // (2) Regrouping the signatures under the lower rank does not verify.
     let mut regrouped = honest_tc.clone();
     regrouped.groups[0].high_qc_round = Round(1);
-    regrouped.high_qc = p.qc1.clone();
+    regrouped.high_extend = HighExtend::Qc(p.qc1.clone());
     let (sibling, proposal) = round5_proposal(&p, &p.qc1, regrouped);
     let mut replica = committed_prefix().replica;
     let out = replica.handle(Event::Proposal(proposal), 100);
@@ -4450,9 +4416,9 @@ fn tc_justified_proposal_must_extend_the_certified_high_qc() {
     );
 }
 
-/// The TC rule holds on its own: a validator whose lock is still QC1 (it never
-/// saw QC2) refuses a proposal extending QC1 when the certificate's signers
-/// reported QC2, and votes it when they reported QC1.
+/// The TC rule holds on its own: a validator that never saw QC2 refuses a
+/// proposal extending QC1 when the certificate's signers reported QC2, and
+/// votes it when they reported QC1.
 #[test]
 fn tc_rule_rejects_extending_below_the_reported_high_qc_without_a_lock() {
     let p = committed_prefix();
@@ -4464,15 +4430,12 @@ fn tc_rule_rejects_extending_below_the_reported_high_qc_without_a_lock() {
         let _ = lagging.handle(
             Event::Proposal(sign_proposal(
                 kp_of(&p.kps, p.b1.author),
-                &Proposal {
-                    block: p.b1.clone(),
-                    last_round_tc: None,
-                },
+                &prop_of(p.b1.clone(), None),
             )),
             100,
         );
         lagging.tree_insert_for_test(p.b2.clone());
-        assert_eq!(lagging.safety.preferred_round, Round(0));
+        assert_eq!(lagging.high_qc().round, Round(0));
         lagging
     };
 
@@ -4489,8 +4452,8 @@ fn tc_rule_rejects_extending_below_the_reported_high_qc_without_a_lock() {
 
 /// A validator that learns QC3 only after the others timed out of round 4
 /// (their timeouts report QC2) still votes the round-5 proposal extending QC2
-/// under that timeout certificate, although its lock is now round 3. A
-/// proposal on consecutive rounds gets no such exception.
+/// under that timeout certificate, although its high QC is now round 3: there
+/// is no lock gating votes.
 #[test]
 fn a_late_certificate_above_the_timeout_certificate_does_not_block_its_proposal() {
     let p = committed_prefix();
@@ -4499,7 +4462,9 @@ fn a_late_certificate_above_the_timeout_certificate_does_not_block_its_proposal(
         let mut replica = committed_prefix().replica;
         let mut out = Vec::new();
         assert!(replica.process_qc(&p.qc3, &mut out));
-        assert_eq!(replica.safety.preferred_round, Round(3));
+        assert_eq!(replica.high_qc().round, Round(3));
+        // The monitored two-chain lock is QC3's block's parent round.
+        assert_eq!(replica.safety.preferred_round, Round(2));
         replica
     };
     let (child, proposal) = round5_proposal(&p, &p.qc2, reported_qc2.clone());
@@ -4516,13 +4481,14 @@ fn a_late_certificate_above_the_timeout_certificate_does_not_block_its_proposal(
     assert!(!voted_for(&out, &sibling));
 }
 
-/// Safety of the timeout-certificate vote clause. B2 is committed: QC3 over
-/// its child B3 formed from the votes of the three honest validators (and was
-/// withheld from them), so each of them holds QC2. They time out, and their
-/// own timeouts form a real certificate. The Byzantine leader of the next
-/// round proposes a sibling of B2 (extending QC1) under that certificate. Every
-/// honest validator refuses it: the certificate reports QC2, which the sibling
-/// does not reach.
+/// Safety and tail-fork resistance under a withheld certificate. B2 is
+/// committed: QC3 over its child B3 formed from the votes of the three honest
+/// validators (and was withheld from them), so each of them holds B3 as its
+/// tip. They time out reporting it, and their own timeouts form a real
+/// certificate whose highest extension is the tip B3. The Byzantine leader of
+/// the next round proposes a sibling of B2 (extending QC1), or a fresh block
+/// on QC2 without an NEC, under that certificate. Every honest validator
+/// refuses both; the re-proposal of B3 is voted.
 #[test]
 fn honest_timeouts_keep_a_committed_block_on_every_timeout_certified_chain() {
     let (kps, vset) = validators();
@@ -4550,10 +4516,7 @@ fn honest_timeouts_keep_a_committed_block_on_every_timeout_certified_chain() {
             let out = core.handle(
                 Event::Proposal(sign_proposal(
                     kp_of(&kps, b.author),
-                    &Proposal {
-                        block: b.clone(),
-                        last_round_tc: None,
-                    },
+                    &prop_of(b.clone(), None),
                 )),
                 100,
             );
@@ -4598,13 +4561,7 @@ fn honest_timeouts_keep_a_committed_block_on_every_timeout_certified_chain() {
         author: byzantine,
         reconfig: None,
     };
-    let proposal = sign_proposal(
-        kp_of(&kps, byzantine),
-        &Proposal {
-            block: sibling.clone(),
-            last_round_tc: Some(tc),
-        },
-    );
+    let proposal = sign_proposal(kp_of(&kps, byzantine), &prop_of(sibling.clone(), Some(tc)));
     for core in cores.iter_mut() {
         let out = core.handle(Event::Proposal(proposal.clone()), 100);
         assert!(
@@ -4612,7 +4569,8 @@ fn honest_timeouts_keep_a_committed_block_on_every_timeout_certified_chain() {
             "a sibling of the committed block"
         );
     }
-    // Positive control: under the same certificate, extending QC2 is voted.
+    // A fresh block on QC2 drops the tip B3: it needs an NEC, which the
+    // honest voters of B3 do not give.
     let child = Block {
         header_version: BLOCK_HEADER_VERSION_V2,
         height: 3,
@@ -4624,48 +4582,46 @@ fn honest_timeouts_keep_a_committed_block_on_every_timeout_certified_chain() {
         author: byzantine,
         reconfig: None,
     };
+    let tc = proposal.inner.last_round_tc.clone().unwrap();
+    assert_eq!(tc.high_tip().map(Tip::id), Some(b3.id()));
     let proposal = sign_proposal(
         kp_of(&kps, byzantine),
-        &Proposal {
-            block: child.clone(),
-            last_round_tc: proposal.inner.last_round_tc.clone(),
-        },
+        &prop_of(child.clone(), Some(tc.clone())),
     );
     for core in cores.iter_mut() {
         let out = core.handle(Event::Proposal(proposal.clone()), 100);
-        assert!(voted_for(&out, &child));
+        assert!(!voted_for(&out, &child), "a fresh block past the tip");
+    }
+    // Positive control: re-proposing B3 unchanged under the certificate.
+    let reproposal = Proposal {
+        epoch: 0,
+        round: Round(4),
+        tip: tc.high_tip().unwrap().clone(),
+        last_round_tc: Some(tc),
+    };
+    let reproposal = sign_proposal(kp_of(&kps, byzantine), &reproposal);
+    for core in cores.iter_mut() {
+        let out = core.handle(Event::Proposal(reproposal.clone()), 100);
+        assert!(voted_for(&out, &b3), "the re-proposed tip is voted");
     }
 }
 
-/// Below the lock, only a timeout certificate whose highest reported round
-/// the parent reaches justifies a vote.
+/// The lock is a monitor, not a gate: a proposal whose parent is below the
+/// monitored two-chain lock is still voted when it is valid, and counted.
 #[test]
-fn below_the_lock_only_a_reached_timeout_certificate_justifies_a_vote() {
+fn a_valid_vote_below_the_monitored_lock_is_cast_and_counted() {
     let p = committed_prefix();
-    let mut rules = azbft_safety::SafetyRules {
-        last_voted_round: Round(4),
-        preferred_round: Round(3),
-    };
-    let block = Block {
-        header_version: BLOCK_HEADER_VERSION_V2,
-        height: 3,
-        timestamp_ms: 30,
-        epoch: 0,
-        round: Round(5),
-        parent_qc: p.qc2.clone(),
-        payload_hash: blake3_id(&b"x".to_vec()),
-        author: p.vset.leader(Round(5)),
-        reconfig: None,
-    };
-    assert!(rules
-        .make_vote_justified(&block, p.kps[0].node_id(), None)
-        .is_none());
-    assert!(rules
-        .make_vote_justified(&block, p.kps[0].node_id(), Some(Round(3)))
-        .is_none());
-    assert!(rules
-        .make_vote_justified(&block, p.kps[0].node_id(), Some(Round(2)))
-        .is_some());
+    let mut replica = committed_prefix().replica;
+    let mut out = Vec::new();
+    assert!(replica.process_qc(&p.qc3, &mut out));
+    assert_eq!(replica.safety.preferred_round, Round(2));
+    // A TC for round 4 that reports QC1 as the highest extension (a valid
+    // certificate formed without the holders of QC2/QC3).
+    let reported_qc1 = tc_from(&p.kps, &p.vset, 0, Round(4), &p.qc1, 3);
+    let (sibling, proposal) = round5_proposal(&p, &p.qc1, reported_qc1);
+    let out = replica.handle(Event::Proposal(proposal), 100);
+    assert!(voted_for(&out, &sibling));
+    assert_eq!(replica.votes_below_lock(), 1);
 }
 
 // ---- BLS-only signing, chain binding and optimistic batch verification ----
@@ -4851,7 +4807,7 @@ fn timeouts_with_different_reported_ranks_form_a_grouped_tc() {
     let tc = core.high_tc.clone().expect("tc formed");
     assert_eq!(tc.groups.len(), 2);
     assert_eq!(tc.max_high_qc_round(), Some(Round(1)));
-    assert_eq!(tc.high_qc, qc1);
+    assert_eq!(tc.high_extend, HighExtend::Qc(qc1));
     assert_eq!(verify_timeout_cert(&CHAIN, &tc, &vset), Ok(()));
 }
 
@@ -4891,7 +4847,7 @@ fn a_forged_timeout_is_dropped_and_the_next_valid_one_completes_the_tc() {
 }
 
 #[test]
-fn a_verified_qc_raises_the_lock_to_its_certified_round() {
+fn a_verified_qc_is_persisted_as_the_high_qc() {
     let (kps, vset) = validators();
     let mut core = core_as(&vset, 0);
     let b1 = block_round1(vset.leader(Round(1)), b"payload-1");
@@ -4903,18 +4859,18 @@ fn a_verified_qc_raises_the_lock_to_its_certified_round() {
         },
         0,
     );
-    assert_eq!(core.safety.preferred_round, Round(1));
+    assert_eq!(core.high_qc().round, Round(1));
     assert_eq!(
-        persist_snapshot(&out).map(|s| s.preferred_round),
+        persist_snapshot(&out).map(|s| s.high_qc.round),
         Some(Round(1)),
-        "the raised lock is persisted before any dependent output"
+        "the new high QC is persisted before any dependent output"
     );
     // A QC that does not verify moves nothing.
     let mut forged = qc_over(b1.id(), Round(5), &kps);
     forged.round = Round(6);
     let mut out = Vec::new();
     assert!(!core.process_qc(&forged, &mut out));
-    assert_eq!(core.safety.preferred_round, Round(1));
+    assert_eq!(core.high_qc().round, Round(1));
 }
 
 #[test]
@@ -4928,13 +4884,15 @@ fn a_round_zero_certificate_other_than_genesis_is_rejected() {
     assert!(core.process_qc(&QuorumCert::genesis(), &mut out));
 }
 
-// ---- Whole-cluster restart with a lock certificate held only in memory ----
+// ---- Whole-cluster restart with certificates held only in memory ----
 
 fn consensus_event(message: ConsensusMessage) -> Event {
     match message {
         ConsensusMessage::Proposal(p) => Event::Proposal(p),
         ConsensusMessage::Vote(v) => Event::Vote(v),
         ConsensusMessage::Timeout(t) => Event::RemoteTimeout(t),
+        ConsensusMessage::RoundRecovery(r) => Event::RoundRecovery(r),
+        ConsensusMessage::NoEndorsement(n) => Event::NoEndorsement(n),
     }
 }
 
@@ -4989,11 +4947,11 @@ fn pump(cores: &mut [ConsensusCore], initial: Vec<(usize, Vec<Command>)>, now: L
     }
 }
 
-/// Every validator persisted `last_voted_round = 5` and a lock on QC4 (over
+/// Every validator persisted `last_voted_round = 5` and a high QC QC4 (over
 /// B4, which extends QC2 through a timeout certificate for round 3); QC5 never
 /// formed and QC4 existed only in memory. The durable tip is B1, committed by
 /// QC2. All four validators restart at once.
-fn whole_cluster_restart(restore_lock: bool) -> (Vec<ConsensusCore>, Hash) {
+fn whole_cluster_restart(restore_certificates: bool) -> (Vec<ConsensusCore>, Hash) {
     let (kps, vset) = validators();
     let mk = |round: u64, height: u64, parent_qc: QuorumCert, tag: &[u8]| Block {
         header_version: BLOCK_HEADER_VERSION_V2,
@@ -5019,13 +4977,13 @@ fn whole_cluster_restart(restore_lock: bool) -> (Vec<ConsensusCore>, Hash) {
     };
     let mut cores: Vec<ConsensusCore> = (0..4)
         .map(|i| {
-            let mut core = core_restored(&vset, i, Some((Round(5), Round(4))))
+            let mut core = core_restored(&vset, i, Some(watermarks(Round(5), Round(4))))
                 .with_chain_anchor(ChainAnchorV2::from_block(&b1));
             core.restore_committed_tip(&durable_tip)
                 .expect("durable tip");
-            if restore_lock {
-                core.restore_lock(&qc4, Some(&b4))
-                    .expect("lock certificate");
+            if restore_certificates {
+                core.restore_safety_certificates(&qc4, Some(&b4), None)
+                    .expect("persisted certificates");
                 assert_eq!(core.high_qc().round, Round(4));
             } else {
                 assert_eq!(core.high_qc().round, Round(2));
@@ -5060,24 +5018,24 @@ fn first_certified_above(cores: &[ConsensusCore], round: Round) -> Option<Block>
 }
 
 #[test]
-fn a_whole_cluster_restart_resumes_from_the_persisted_lock_certificate() {
+fn a_whole_cluster_restart_resumes_from_the_persisted_high_qc() {
     let (cores, b4) = whole_cluster_restart(true);
     let extended =
         first_certified_above(&cores, Round(4)).expect("a block extending QC4 is certified");
     assert_eq!(
         extended.parent_qc.block_id, b4,
-        "it extends the locked block"
+        "it extends the persisted high QC's block"
     );
 }
 
 /// With the watermarks alone, a validator would report QC2 in its timeouts,
-/// below its round-4 lock, and a timeout certificate of such reports would
-/// justify a sibling of B4. A core restored with a lock round but without its
-/// certificate therefore signs nothing and persists nothing.
+/// below the QC4 it reported before, and a timeout certificate of such
+/// reports would justify a sibling of B4. A core restored with a rank but
+/// without its certificate therefore signs nothing and persists nothing.
 #[test]
-fn without_the_persisted_lock_certificate_a_restarted_validator_signs_nothing() {
+fn without_the_persisted_certificates_a_restarted_validator_signs_nothing() {
     let (cores, _) = whole_cluster_restart(false);
-    assert!(cores.iter().all(|c| c.lock_certificate_missing()));
+    assert!(cores.iter().all(|c| c.certificates_missing()));
     assert!(first_certified_above(&cores, Round(4)).is_none());
     assert!(cores.iter().all(|c| c.high_qc().round == Round(2)));
 }
@@ -5086,11 +5044,11 @@ fn without_the_persisted_lock_certificate_a_restarted_validator_signs_nothing() 
 /// a round-3 timeout certificate and is certified by QC4; B6 extends QC4
 /// through a round-5 timeout certificate and is certified by QC6. Nothing
 /// above B1 commits, and every validator persisted `last_voted_round = 6` and
-/// a lock on QC6. All four restart at once; `held[i]` is what validator `i`
+/// the high QC QC6. All four restart at once; `held[i]` is what validator `i`
 /// restores beyond its durable tip: the uncommitted blocks it kept, or none.
-fn restart_above_an_uncommitted_lock(
+fn restart_above_an_uncommitted_high_qc(
     held: [&[u64]; 4],
-    lock_block_in_slot: bool,
+    high_qc_block_in_slot: bool,
 ) -> Vec<ConsensusCore> {
     let (kps, vset) = validators();
     let mk = |round: u64, height: u64, parent_qc: QuorumCert, tag: &[u8]| Block {
@@ -5120,7 +5078,7 @@ fn restart_above_an_uncommitted_lock(
     let by_round = |round: u64| if round == 4 { &b4 } else { &b6 };
     let mut cores: Vec<ConsensusCore> = (0..4)
         .map(|i| {
-            let mut core = core_restored(&vset, i, Some((Round(6), Round(6))))
+            let mut core = core_restored(&vset, i, Some(watermarks(Round(6), Round(6))))
                 .with_chain_anchor(ChainAnchorV2::from_block(&b1));
             core.restore_committed_tip(&durable_tip)
                 .expect("durable tip");
@@ -5128,13 +5086,13 @@ fn restart_above_an_uncommitted_lock(
                 core.restore_uncommitted_block(by_round(*round))
                     .expect("restored block");
             }
-            core.restore_lock(&qc6, lock_block_in_slot.then_some(&b6))
-                .expect("lock certificate");
+            core.restore_safety_certificates(&qc6, high_qc_block_in_slot.then_some(&b6), None)
+                .expect("persisted certificates");
             assert_eq!(core.high_qc().round, Round(6));
-            // The locked block comes from the slot or, failing that, from the
-            // restored tree.
-            let installed = held[i].contains(&6) || (lock_block_in_slot && held[i].contains(&4));
-            assert_eq!(core.lock_block.is_some(), installed, "validator {i}");
+            // The certified block comes from the slot or, failing that, from
+            // the restored tree; it enters the tree when its parent is known.
+            let installed = held[i].contains(&6) || (high_qc_block_in_slot && held[i].contains(&4));
+            assert_eq!(core.contains_block(&b6.id()), installed, "validator {i}");
             core
         })
         .collect();
@@ -5156,9 +5114,9 @@ fn restart_above_an_uncommitted_lock(
 }
 
 #[test]
-fn a_restart_above_an_uncommitted_lock_resumes_from_the_restored_blocks() {
+fn a_restart_above_an_uncommitted_high_qc_resumes_from_the_restored_blocks() {
     // Validator 3 kept nothing beyond its tip; the other three kept B4 and B6.
-    let cores = restart_above_an_uncommitted_lock([&[4, 6], &[4, 6], &[4, 6], &[]], false);
+    let cores = restart_above_an_uncommitted_high_qc([&[4, 6], &[4, 6], &[4, 6], &[]], false);
     assert!(
         cores.iter().any(|c| c.high_qc().round > Round(6)),
         "a proposal extending QC6 is certified"
@@ -5166,10 +5124,10 @@ fn a_restart_above_an_uncommitted_lock_resumes_from_the_restored_blocks() {
 }
 
 #[test]
-fn a_restart_above_an_uncommitted_lock_without_its_blocks_cannot_progress() {
-    // Only the lock certificate (and the locked block itself) survives: B4 is
+fn a_restart_above_an_uncommitted_high_qc_without_its_blocks_cannot_progress() {
+    // Only the certificate (and the certified block itself) survives: B4 is
     // gone everywhere, so B6 cannot be installed and nothing extends QC6.
-    let cores = restart_above_an_uncommitted_lock([&[], &[], &[], &[]], true);
+    let cores = restart_above_an_uncommitted_high_qc([&[], &[], &[], &[]], true);
     assert!(cores.iter().all(|c| c.high_qc().round == Round(6)));
     assert!(
         cores.iter().all(|c| c.round() > Round(8)),
@@ -5222,30 +5180,30 @@ fn a_restored_uncommitted_block_needs_a_known_parent_a_valid_header_and_a_verifi
     assert_eq!(
         core.high_qc().round,
         Round(0),
-        "watermarks are left to restore_lock"
+        "certificates are left to restore_safety_certificates"
     );
 }
 
-/// A snapshot with a non-zero lock round but the genesis certificate is
-/// refused, and the core then neither signs nor persists until a verified QC
-/// at or above its lock round arrives.
+/// A snapshot with a non-zero rank whose certificate cannot be restored (here
+/// the genesis QC is offered) is refused, and the core then neither signs nor
+/// persists until a verified QC of at least that rank arrives.
 #[test]
-fn a_missing_lock_certificate_blocks_signing_and_persisting() {
+fn a_missing_restored_certificate_blocks_signing_and_persisting() {
     let (kps, vset) = validators();
     let b1 = block_round1(vset.leader(Round(1)), b"payload-1");
-    let mut core = core_restored(&vset, 0, Some((Round(0), Round(2))));
+    let mut core = core_restored(&vset, 0, Some(watermarks(Round(0), Round(2))));
     assert_eq!(
-        core.restore_lock(&QuorumCert::genesis(), None),
-        Err("lock certificate is missing for a non-zero lock")
+        core.restore_safety_certificates(&QuorumCert::genesis(), None, None),
+        Err("restored certificates are below the persisted rank")
     );
-    assert!(core.lock_certificate_missing());
+    assert!(core.certificates_missing());
     let started = core.start();
     assert!(!started.iter().any(|c| matches!(
         c,
         Command::Send(..) | Command::Broadcast(_) | Command::CreatePayload { .. }
     )));
     // A local timeout moves the vote watermark, but neither a timeout nor a
-    // snapshot with the genesis lock certificate leaves the core.
+    // snapshot with the genesis QC leaves the core.
     let round = core.round();
     let out = core.handle(Event::LocalTimeout(round), 0);
     assert_eq!(core.safety.last_voted_round, round, "the watermark moved");
@@ -5254,8 +5212,8 @@ fn a_missing_lock_certificate_blocks_signing_and_persisting() {
         .iter()
         .any(|c| matches!(c, Command::Broadcast(_) | Command::Send(..))));
 
-    // A verified QC at the lock round restores the certificate; the next
-    // snapshot carries it.
+    // A verified QC of the restored rank restores it; the next snapshot
+    // carries it.
     core.tree_insert_for_test(b1.clone());
     let b2 = Block {
         header_version: BLOCK_HEADER_VERSION_V2,
@@ -5277,14 +5235,88 @@ fn a_missing_lock_certificate_blocks_signing_and_persisting() {
         },
         0,
     );
-    assert!(!core.lock_certificate_missing());
-    assert_eq!(persist_snapshot(&out).map(|s| s.lock_qc), Some(qc2));
+    assert!(!core.certificates_missing());
+    assert_eq!(persist_snapshot(&out).map(|s| s.high_qc), Some(qc2));
 }
 
-/// A durable tip whose commit QC is at or above the restored lock round
-/// carries the lock certificate, so the snapshot's own may be absent.
+/// A restored tip is part of the persisted rank: without it the core signs
+/// nothing, and with it its timeout reports the tip (and votes for it).
 #[test]
-fn a_durable_tip_at_the_lock_round_supplies_the_lock_certificate() {
+fn a_restored_tip_is_reported_after_a_restart() {
+    let (kps, vset) = validators();
+    let leader1 = vset.leader(Round(1));
+    let me_idx = kps.iter().position(|k| k.node_id() != leader1).unwrap();
+    let mut voter = core_as(&vset, me_idx);
+    let b1 = block_round1(leader1, b"payload-1");
+    let out = voter.handle(
+        Event::Proposal(sign_proposal(
+            kp_of(&kps, leader1),
+            &prop_of(b1.clone(), None),
+        )),
+        0,
+    );
+    let snap = persist_snapshot(&out).expect("the vote persists its tip");
+    let tip = snap.high_tip.clone().expect("the voted block is the tip");
+    assert_eq!(tip.id(), b1.id());
+    assert_eq!(
+        snap.rank(),
+        Rank::Tip {
+            round: Round(1),
+            qc_round: Round(0)
+        }
+    );
+
+    let mut lost = core_restored(&vset, me_idx, Some(snap.clone()));
+    assert_eq!(
+        lost.restore_safety_certificates(&snap.high_qc, None, None),
+        Err("restored certificates are below the persisted rank")
+    );
+    assert!(lost.certificates_missing());
+
+    let mut restored = core_restored(&vset, me_idx, Some(snap.clone()));
+    restored
+        .restore_safety_certificates(&snap.high_qc, None, Some(&tip))
+        .expect("tip restored");
+    // A forged tip is refused.
+    let mut forged = tip.clone();
+    forged.author_sig[5] ^= 1;
+    let mut other = core_restored(&vset, me_idx, Some(snap.clone()));
+    assert_eq!(
+        other.restore_safety_certificates(&snap.high_qc, None, Some(&forged)),
+        Err("restored tip does not verify")
+    );
+    // The restored core voted round 1, so it times out round 2 reporting the
+    // tip; the tip vote is for round 2 (it did not vote in round 2).
+    let round = Round(2);
+    let _ = restored.handle(Event::LocalTimeout(Round(1)), 0);
+    let mut out = Vec::new();
+    restored.advance_round(round, RoundExit::TimedOut, &mut out);
+    let out = restored.handle(Event::LocalTimeout(round), 0);
+    let timeout = out
+        .iter()
+        .find_map(|c| match c {
+            Command::Broadcast(ConsensusMessage::Timeout(t)) => Some(t.inner.clone()),
+            _ => None,
+        })
+        .expect("timeout");
+    assert_eq!(
+        timeout.info.rank(),
+        Rank::Tip {
+            round: Round(1),
+            qc_round: Round(0)
+        }
+    );
+    assert!(matches!(&timeout.high_extend, HighExtend::Tip(t) if t.id() == b1.id()));
+    assert!(
+        timeout.tip_vote.is_some(),
+        "the tip vote is its one vote of round 2"
+    );
+}
+
+/// A durable tip whose commit QC is at or above the restored rank carries the
+/// certificate, so the snapshot's own may be absent.
+#[test]
+fn a_durable_tip_at_the_restored_rank_supplies_the_certificate() {
     let (kps, vset) = validators();
     let b4 = Block {
         header_version: BLOCK_HEADER_VERSION_V2,
@@ -5309,7 +5341,7 @@ fn a_durable_tip_at_the_lock_round_supplies_the_lock_certificate() {
         reconfig: None,
     };
     let commit_qc = qc_over(b5.id(), Round(5), &kps);
-    let mut core = core_restored(&vset, 0, Some((Round(5), Round(4))))
+    let mut core = core_restored(&vset, 0, Some(watermarks(Round(5), Round(4))))
         .with_chain_anchor(ChainAnchorV2::from_block(&b4));
     core.restore_committed_tip(&CommitCert {
         block: b4,
@@ -5317,29 +5349,30 @@ fn a_durable_tip_at_the_lock_round_supplies_the_lock_certificate() {
         commit_qc: commit_qc.clone(),
     })
     .expect("durable tip");
-    assert!(!core.lock_certificate_missing());
-    assert_eq!(core.safety.preferred_round, Round(5));
-    assert_eq!(core.lock_qc, commit_qc);
-    assert_eq!(core.lock_block, Some(b5));
-    assert_eq!(core.restore_lock(&QuorumCert::genesis(), None), Ok(()));
+    assert!(!core.certificates_missing());
+    assert_eq!(core.high_qc(), &commit_qc);
+    assert_eq!(core.high_qc_block, Some(b5));
+    assert_eq!(
+        core.restore_safety_certificates(&QuorumCert::genesis(), None, None),
+        Ok(())
+    );
 }
 
 #[test]
-fn a_lock_certificate_below_the_restored_lock_is_refused() {
+fn restored_certificates_below_the_persisted_rank_are_refused() {
     let (kps, vset) = validators();
     let b1 = block_round1(vset.leader(Round(1)), b"payload-1");
     let qc1 = qc_over(b1.id(), Round(1), &kps);
-    let mut core = core_restored(&vset, 0, Some((Round(3), Round(2))));
+    let mut core = core_restored(&vset, 0, Some(watermarks(Round(3), Round(2))));
     assert_eq!(
-        core.restore_lock(&qc1, Some(&b1)),
-        Err("lock certificate is below the restored lock")
+        core.restore_safety_certificates(&qc1, Some(&b1), None),
+        Err("restored certificates are below the persisted rank")
     );
-    assert_eq!(core.lock_qc, QuorumCert::genesis());
-    assert_eq!(core.high_qc().round, Round(0));
+    assert!(core.certificates_missing());
 }
 
 #[test]
-fn the_lock_certificate_and_its_block_are_persisted_when_the_lock_rises() {
+fn the_high_qc_and_its_block_are_persisted_when_the_high_qc_rises() {
     let (kps, vset) = validators();
     let b1 = block_round1(vset.leader(Round(1)), b"payload-1");
     let qc1 = qc_over(b1.id(), Round(1), &kps);
@@ -5353,24 +5386,29 @@ fn the_lock_certificate_and_its_block_are_persisted_when_the_lock_rises() {
         0,
     );
     let snapshot = persist_snapshot(&out).expect("persisted");
-    assert_eq!(snapshot.preferred_round, Round(1));
-    assert_eq!(snapshot.lock_qc, qc1);
-    assert_eq!(snapshot.lock_block, Some(b1));
+    assert_eq!(snapshot.high_qc, qc1);
+    assert_eq!(snapshot.high_qc_block, Some(b1));
 }
 
 #[test]
-fn restore_lock_rejects_a_certificate_above_the_lock_or_that_does_not_verify() {
+fn restore_safety_certificates_rejects_a_certificate_that_does_not_verify() {
     let (kps, vset) = validators();
     let b1 = block_round1(vset.leader(Round(1)), b"payload-1");
     let qc1 = qc_over(b1.id(), Round(1), &kps);
-    let mut above = core_restored(&vset, 0, Some((Round(1), Round(0))));
-    assert!(above.restore_lock(&qc1, Some(&b1)).is_err());
     let mut forged = qc1.clone();
-    forged.round = Round(1);
     forged.agg.agg_sig[3] ^= 1;
-    let mut core = core_restored(&vset, 0, Some((Round(1), Round(1))));
-    assert!(core.restore_lock(&forged, Some(&b1)).is_err());
-    assert!(core.restore_lock(&qc1, Some(&b1)).is_ok());
+    let mut core = core_restored(&vset, 0, Some(watermarks(Round(1), Round(1))));
+    assert!(core
+        .restore_safety_certificates(&forged, Some(&b1), None)
+        .is_err());
+    // A certificate above the persisted rank is accepted.
+    let mut higher = core_restored(&vset, 0, Some(watermarks(Round(1), Round(0))));
+    assert!(higher
+        .restore_safety_certificates(&qc1, Some(&b1), None)
+        .is_ok());
+    assert!(core
+        .restore_safety_certificates(&qc1, Some(&b1), None)
+        .is_ok());
     assert_eq!(core.high_qc(), &qc1);
     assert!(core.contains_block(&b1.id()));
     assert_eq!(core.round(), Round(2));
@@ -5438,7 +5476,7 @@ fn a_timeout_understating_its_carried_qc_is_not_collected_and_cannot_block_the_t
     for (i, k) in kps.iter().enumerate() {
         let mut t = timeout_msg(0, Round(3), QuorumCert::genesis(), k.node_id());
         if i == 2 {
-            t.high_qc = qc1.clone();
+            t.high_extend = HighExtend::Qc(qc1.clone());
         }
         let _ = core.handle(Event::RemoteTimeout(sign_timeout(k, &t)), 0);
     }
@@ -5452,9 +5490,9 @@ fn a_timeout_understating_its_carried_qc_is_not_collected_and_cannot_block_the_t
     assert_eq!(verify_timeout_cert(&CHAIN, &tc, &vset), Ok(()));
 }
 
-/// A verified QC raises the lock even when its block is not in the tree.
+/// A verified QC becomes the high QC even when its block is not in the tree.
 #[test]
-fn a_verified_qc_for_an_unknown_block_raises_the_lock() {
+fn a_verified_qc_for_an_unknown_block_becomes_the_high_qc() {
     let (kps, vset) = validators();
     let mut core = core_as(&vset, 0);
     let unknown = Hash([0x77; 32]);
@@ -5462,7 +5500,10 @@ fn a_verified_qc_for_an_unknown_block_raises_the_lock() {
     assert!(!core.contains_block(&unknown));
     let mut out = Vec::new();
     assert!(core.process_qc(&qc, &mut out));
-    assert_eq!(core.safety.preferred_round, Round(5));
-    assert_eq!(core.safety_snapshot().lock_qc, qc);
-    assert_eq!(core.safety_snapshot().lock_block, None);
+    assert_eq!(core.safety_snapshot().high_qc, qc);
+    assert_eq!(core.safety_snapshot().high_qc_block, None);
+    assert_eq!(core.round(), Round(6));
 }
+
+mod tail_fork;
+mod tail_fork_rules;
