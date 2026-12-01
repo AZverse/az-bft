@@ -21,12 +21,54 @@ impl Default for SafetyRules {
 impl SafetyRules {
     /// Rule 1 (voting): vote iff round-monotone AND extends at least the locked round.
     pub fn make_vote(&mut self, b: &Block, voter: NodeId) -> Option<Vote> {
+        self.make_vote_justified(b, voter, None)
+    }
+
+    /// Rule 1 with the timeout-certificate clause.
+    ///
+    /// `tc_high_qc_round` is `Some(h)` when `b` follows a verified timeout
+    /// certificate for round `b.round - 1` whose signers' highest reported
+    /// high-QC round is `h`, and `b.parent_qc.round >= h` was checked. Such a
+    /// block is voted even when its parent is below the lock. Otherwise the
+    /// parent must be at least the locked round.
+    ///
+    /// Safety. Let block `B` at round `k` be committed: `QC_k` certifies `B`
+    /// and `QC_{k+1}` certifies its child `C` at round `k + 1`. Every honest
+    /// voter of `C` processed `QC_k` before voting, so it holds a high QC of
+    /// round at least `k` from then on (its persisted lock certificate carries
+    /// it across a restart), and it reports that round, signed, in every later
+    /// timeout. At least `f + 1` honest validators voted `C`. Any timeout
+    /// certificate for a round above `k + 1` has `2f + 1` signers, so one of
+    /// those honest voters signed it and its highest reported round is at least
+    /// `k`; a block justified by it extends a QC of round at least `k`. A block
+    /// at round `k + 2` or later justified by its parent instead (consecutive
+    /// rounds) extends a QC of round at least `k + 1`. By induction over rounds,
+    /// every QC above round `k + 1` certifies a descendant of `B`. Honest votes
+    /// under this rule are a subset of those allowed by the two-chain rule of
+    /// Jolteon (vote on a consecutive parent, or on a timeout certificate with
+    /// the parent at least its highest reported round): the lock only removes
+    /// votes for consecutive proposals. The remaining ingredients of that proof
+    /// hold here: one vote per round (`last_voted_round`), no vote in a round
+    /// after timing out in it (`mark_timeout`), and authenticated reported
+    /// rounds (each timeout signature covers its signer's high-QC round).
+    ///
+    /// Liveness. Without the clause, a validator that learns a certificate for
+    /// round `r` only after the others timed out of `r` would refuse the
+    /// round `r + 1` proposal extending round `r - 1`, although the timeout
+    /// certificate shows no honest signer had seen round `r` certified.
+    pub fn make_vote_justified(
+        &mut self,
+        b: &Block,
+        voter: NodeId,
+        tc_high_qc_round: Option<Round>,
+    ) -> Option<Vote> {
         if b.round <= self.last_voted_round {
             return None;
         } // ① monotone
-        if b.parent_qc.round < self.preferred_round {
+        let tc_justified = tc_high_qc_round.is_some_and(|h| b.parent_qc.round >= h);
+        if b.parent_qc.round < self.preferred_round && !tc_justified {
             return None;
-        } // ② lock
+        } // ② lock, or a timeout certificate the parent reaches
         self.last_voted_round = b.round;
         Some(Vote {
             epoch: b.epoch,
@@ -43,10 +85,17 @@ impl SafetyRules {
         self.last_voted_round = self.last_voted_round.max(round);
     }
 
-    /// Raise the lock to the grandparent round (used by Rule 2 and tests).
-    pub fn update_on_qc_parent_round(&mut self, parent_qc_round: Round) {
-        if parent_qc_round > self.preferred_round {
-            self.preferred_round = parent_qc_round;
+    /// Raise the lock to the round of a verified QC.
+    ///
+    /// The lock is the highest certified round this validator has seen. With
+    /// the two-chain commit rule, a block committed by consecutive QCs at
+    /// rounds `k` and `k + 1` has every honest voter of round `k + 1` holding
+    /// `QC_k`, so locking on the certified round (and persisting it) keeps those
+    /// voters from certifying a conflicting block, including after a restart
+    /// that loses the in-memory high QC.
+    pub fn observe_qc_round(&mut self, qc_round: Round) {
+        if qc_round > self.preferred_round {
+            self.preferred_round = qc_round;
         }
     }
 
@@ -59,9 +108,10 @@ impl SafetyRules {
         }
     }
 
-    /// Rule 2: on QC(b) — raise lock to parent round, return commit target (if any).
-    pub fn update_on_qc(&mut self, b: &Block) -> Option<Hash> {
-        self.update_on_qc_parent_round(b.parent_qc.round);
+    /// Rule 2: on a verified QC at `qc_round` certifying `b`, raise the lock and
+    /// return the commit target (if any).
+    pub fn update_on_qc(&mut self, qc_round: Round, b: &Block) -> Option<Hash> {
+        self.observe_qc_round(qc_round);
         self.commit_target(b)
     }
 }
@@ -80,7 +130,7 @@ mod tests {
             parent_qc: QuorumCert {
                 block_id: Hash([round as u8; 32]),
                 round: Round(parent_round),
-                agg: AggSig::default(),
+                agg: BlsAgg::empty(),
             },
             payload_hash: Hash::default(),
             author: NodeId::default(),
@@ -116,7 +166,7 @@ mod tests {
     #[test]
     fn lock_rule_blocks_old_extension() {
         let mut s = SafetyRules::default();
-        s.update_on_qc_parent_round(Round(5)); // raise preferred_round to 5
+        s.observe_qc_round(Round(5)); // raise preferred_round to 5
         assert!(
             s.make_vote(&block(7, 4), v()).is_none(),
             "parent_qc.round 4 < preferred 5 -> no vote"
@@ -141,8 +191,8 @@ mod tests {
     fn update_on_qc_raises_lock_and_returns_commit() {
         let mut s = SafetyRules::default();
         let b = block(6, 5);
-        let committed = s.update_on_qc(&b);
-        assert_eq!(s.preferred_round, Round(5)); // lock raised to parent round
+        let committed = s.update_on_qc(Round(6), &b);
+        assert_eq!(s.preferred_round, Round(6)); // lock raised to the certified round
         assert_eq!(committed, Some(b.parent_qc.block_id));
     }
 
@@ -168,7 +218,7 @@ mod tests {
                 if pr >= r { continue; }
                 let before = s.preferred_round;
                 let b = block(r, pr);
-                let committed = s.update_on_qc(&b);
+                let committed = s.update_on_qc(b.round, &b);
                 proptest::prop_assert!(s.preferred_round >= before);        // lock monotone
                 proptest::prop_assert_eq!(committed.is_some(), pr + 1 == r); // commit only consecutive
             }

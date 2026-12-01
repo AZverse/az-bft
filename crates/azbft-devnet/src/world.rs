@@ -5,7 +5,7 @@ use crate::invariant::agreement;
 use crate::net::Network;
 use crate::transcript::{DevnetTranscript, TRANSCRIPT_VERSION};
 use crate::{DevnetConfig, DevnetError};
-use azbft_core::{AggScheme, Command, ConsensusCore, Event};
+use azbft_core::{Command, ConsensusCore, Event};
 use azbft_crypto::bls::BlsSecretKey;
 use azbft_crypto::keypair::Keypair;
 use azbft_types::{ConsensusMessage, LeaderSchedule, Member, NodeId, Round, ValidatorSet};
@@ -93,13 +93,13 @@ impl World {
             .copied()
             .enumerate()
             .map(|(index, seed)| {
-                let mut core = ConsensusCore::with_signer_scheme(
+                let mut core = ConsensusCore::with_signer(
+                    crate::devnet_chain(config.seed),
                     0,
                     validator_set.clone(),
                     BASE_TIMER,
                     Box::new(DeterministicSigner::from_seed(seed)),
                     operator_public_key.clone(),
-                    AggScheme::Bls,
                 );
                 core.set_leader_mode(schedule);
                 NodeDriver::new(core, unavailable.contains(&index))
@@ -194,6 +194,7 @@ impl World {
         Ok(DevnetTranscript {
             version: TRANSCRIPT_VERSION,
             seed: self.config.seed,
+            chain: crate::devnet_chain(self.config.seed),
             validator_set: self.validator_set,
             finalized: records,
             view_changes: self.view_changes,

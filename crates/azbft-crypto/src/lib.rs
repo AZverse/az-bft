@@ -7,5 +7,7 @@ pub mod domain;
 pub mod keypair;
 #[doc(hidden)]
 pub mod perf;
+#[cfg(any(test, feature = "insecure-test-keys"))]
+pub mod test_keys;
 
 pub use keypair::*;

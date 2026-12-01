@@ -1,4 +1,4 @@
-use crate::cert::QuorumCert;
+use crate::cert::{QuorumCert, SignerBitmap};
 use crate::ids::{blake3_id, NodeId, Round};
 use crate::leader_schedule::LeaderSchedule;
 use borsh::{BorshDeserialize, BorshSerialize};
@@ -139,6 +139,45 @@ impl ValidatorSet {
             .map(|m| m.bls_pop.as_slice())
             .filter(|b| !b.is_empty())
     }
+    /// Index of `id` in this set's sorted member list (its signer-bitmap bit).
+    pub fn index_of(&self, id: &NodeId) -> Option<usize> {
+        self.members.binary_search_by_key(id, |m| m.node_id).ok()
+    }
+    /// The members a signer bitmap names, in index order. `None` unless the
+    /// bitmap is canonical for this set's size.
+    pub fn signers_of(&self, signers: &SignerBitmap) -> Option<Vec<NodeId>> {
+        if !signers.is_canonical_for(self.members.len()) {
+            return None;
+        }
+        Some(
+            signers
+                .indices()
+                .into_iter()
+                .map(|i| self.members[i].node_id)
+                .collect(),
+        )
+    }
+    /// The canonical bitmap naming `ids`. `None` if any id is not a member.
+    pub fn bitmap_of<'a>(&self, ids: impl IntoIterator<Item = &'a NodeId>) -> Option<SignerBitmap> {
+        let indices = ids
+            .into_iter()
+            .map(|id| self.index_of(id))
+            .collect::<Option<Vec<_>>>()?;
+        SignerBitmap::from_indices(self.members.len(), indices)
+    }
+    /// Total stake of the members a canonical bitmap names; `None` otherwise.
+    pub fn stake_of_bitmap(&self, signers: &SignerBitmap) -> Option<Stake> {
+        if !signers.is_canonical_for(self.members.len()) {
+            return None;
+        }
+        Some(
+            signers
+                .indices()
+                .into_iter()
+                .map(|i| self.members[i].stake)
+                .sum(),
+        )
+    }
     pub fn leader(&self, round: Round) -> NodeId {
         let i = (round.0 as usize) % self.members.len();
         self.members[i].node_id
@@ -217,8 +256,12 @@ impl ValidatorSet {
         let Some(qc) = liveness.filter(|q| mode.skips_absent() && q.round.0 != 0) else {
             return base;
         };
-        let signers = qc.agg.signers();
-        if !self.members.iter().any(|m| signers.contains(&m.node_id)) {
+        // A bitmap that is not canonical for this set cannot name its members
+        // (for example a QC formed under another set): no presence evidence.
+        let Some(signers) = self.signers_of(&qc.agg.signers) else {
+            return base;
+        };
+        if signers.is_empty() {
             return base;
         }
         let parent_author = parent_author.filter(|_| mode.counts_parent_author());
@@ -554,13 +597,22 @@ mod tests {
 
     /// A liveness QC at `round` signed by exactly `signers` (signatures are not
     /// checked by `leader_after`; only the named signer set matters).
-    fn liveness(round: u64, signers: &[u8]) -> QuorumCert {
+    fn liveness(v: &ValidatorSet, round: u64, signers: &[u8]) -> QuorumCert {
         QuorumCert {
             block_id: blake3_id(&round),
             round: Round(round),
-            agg: crate::cert::AggSig::Secp(
-                signers.iter().map(|&i| (NodeId([i; 20]), vec![])).collect(),
-            ),
+            agg: crate::cert::BlsAgg {
+                agg_sig: [0; 96],
+                signers: v
+                    .bitmap_of(
+                        signers
+                            .iter()
+                            .map(|&i| NodeId([i; 20]))
+                            .collect::<Vec<_>>()
+                            .iter(),
+                    )
+                    .expect("signers are members"),
+            },
         }
     }
 
@@ -570,7 +622,7 @@ mod tests {
         let mode = LeaderSchedule::RoundRobinSkipAbsent;
         for absent in 0..4u8 {
             let present: Vec<u8> = (0..4).filter(|&i| i != absent).collect();
-            let qc = liveness(7, &present);
+            let qc = liveness(&v, 7, &present);
             for r in 1..40u64 {
                 let base = v.leader(Round(r));
                 let got = v.leader_after(Round(r), mode, Some(&qc), None);
@@ -588,7 +640,7 @@ mod tests {
     fn round_robin_skip_absent_skips_several_absent_members_in_order() {
         let v = vs(7);
         // members 2 and 3 absent: round 2 and round 3 both go to member 4
-        let qc = liveness(9, &[0, 1, 4, 5, 6]);
+        let qc = liveness(&v, 9, &[0, 1, 4, 5, 6]);
         let mode = LeaderSchedule::RoundRobinSkipAbsent;
         assert_eq!(
             v.leader_after(Round(2), mode, Some(&qc), None),
@@ -612,8 +664,11 @@ mod tests {
     fn skip_absent_without_a_usable_liveness_qc_keeps_the_base_schedule() {
         let v = vs_staked(&[1, 2, 3, 4]);
         let unknown_signers = QuorumCert {
-            agg: crate::cert::AggSig::Secp(vec![(NodeId([99; 20]), vec![])]),
-            ..liveness(5, &[])
+            agg: crate::cert::BlsAgg {
+                agg_sig: [0; 96],
+                signers: SignerBitmap::from_bytes(vec![0xff; 32]),
+            },
+            ..liveness(&v, 5, &[])
         };
         for (mode, base) in [
             (
@@ -650,7 +705,7 @@ mod tests {
     #[test]
     fn base_schedules_ignore_the_liveness_qc() {
         let v = vs_staked(&[1, 2, 3, 4]);
-        let qc = liveness(3, &[0]);
+        let qc = liveness(&v, 3, &[0]);
         for r in 0..30u64 {
             assert_eq!(
                 v.leader_after(Round(r), LeaderSchedule::RoundRobin, Some(&qc), None),
@@ -667,7 +722,7 @@ mod tests {
     fn stake_weighted_skip_absent_never_picks_an_absent_member_and_keeps_present_ones() {
         let v = vs_staked(&[5, 1, 3, 2]);
         let mode = LeaderSchedule::StakeWeightedSkipAbsent;
-        let qc = liveness(11, &[1, 2, 3]); // the heaviest member 0 is absent
+        let qc = liveness(&v, 11, &[1, 2, 3]); // the heaviest member 0 is absent
         let mut moved = 0;
         let mut counts = [0u32; 4];
         for r in 0..600u64 {
@@ -691,7 +746,7 @@ mod tests {
     #[test]
     fn parent_present_lets_the_parent_author_keep_its_base_rounds() {
         let v = vs(4);
-        let qc = liveness(7, &[0, 1, 2]); // the parent's author, member 3, is not in its QC
+        let qc = liveness(&v, 7, &[0, 1, 2]); // the parent's author, member 3, is not in its QC
         let author = Some(NodeId([3; 20]));
         for r in 1..40u64 {
             let base = v.leader(Round(r));
@@ -723,7 +778,7 @@ mod tests {
     #[test]
     fn parent_present_still_skips_a_member_that_is_truly_absent() {
         let v = vs(4);
-        let qc = liveness(7, &[0, 1, 2]); // member 3 is absent and did not author the parent
+        let qc = liveness(&v, 7, &[0, 1, 2]); // member 3 is absent and did not author the parent
         let mode = LeaderSchedule::RoundRobinSkipAbsentParent;
         for r in 1..40u64 {
             let base = v.leader(Round(r));
@@ -741,8 +796,11 @@ mod tests {
         let v = vs(4);
         let mode = LeaderSchedule::RoundRobinSkipAbsentParent;
         let other_set = QuorumCert {
-            agg: crate::cert::AggSig::Secp(vec![(NodeId([99; 20]), vec![])]),
-            ..liveness(5, &[])
+            agg: crate::cert::BlsAgg {
+                agg_sig: [0; 96],
+                signers: SignerBitmap::from_bytes(vec![0xff; 32]),
+            },
+            ..liveness(&v, 5, &[])
         };
         let author = Some(NodeId([2; 20]));
         for r in 0..30u64 {
@@ -768,7 +826,7 @@ mod tests {
     #[test]
     fn parent_present_ignores_an_author_from_outside_the_set() {
         let v = vs(4);
-        let qc = liveness(7, &[0, 1, 2]);
+        let qc = liveness(&v, 7, &[0, 1, 2]);
         for r in 1..40u64 {
             assert_eq!(
                 v.leader_after(
@@ -791,7 +849,7 @@ mod tests {
     #[test]
     fn earlier_schedules_ignore_the_parent_author() {
         let v = vs_staked(&[5, 1, 3, 2]);
-        let qc = liveness(11, &[1, 2, 3]);
+        let qc = liveness(&v, 11, &[1, 2, 3]);
         let author = Some(NodeId([0; 20]));
         for mode in [
             LeaderSchedule::RoundRobin,
@@ -812,7 +870,7 @@ mod tests {
     #[test]
     fn stake_weighted_parent_present_keeps_the_parent_authors_rounds() {
         let v = vs_staked(&[5, 1, 3, 2]);
-        let qc = liveness(11, &[1, 2, 3]); // the heaviest member 0 authored the parent
+        let qc = liveness(&v, 11, &[1, 2, 3]); // the heaviest member 0 authored the parent
         let mode = LeaderSchedule::StakeWeightedSkipAbsentParent;
         let mut moved = 0;
         for r in 0..600u64 {
@@ -835,7 +893,7 @@ mod tests {
     fn stake_weighted_parent_present_remaps_over_the_signers_and_the_parent_author() {
         // Member 3 is truly absent; member 0 authored the parent but is missing from its QC.
         let v = vs_staked(&[5, 1, 3, 2]);
-        let qc = liveness(11, &[1, 2]);
+        let qc = liveness(&v, 11, &[1, 2]);
         let mode = LeaderSchedule::StakeWeightedSkipAbsentParent;
         let author = Some(NodeId([0; 20]));
         let (mut to_author, mut to_signers) = (0, 0);
@@ -889,7 +947,7 @@ mod tests {
                     v.leader_after(
                         Round(r),
                         mode,
-                        Some(&liveness(r - 1, &signers)),
+                        Some(&liveness(&v, r - 1, &signers)),
                         Some(parent),
                     )
                 };

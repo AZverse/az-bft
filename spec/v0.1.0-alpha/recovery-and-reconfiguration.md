@@ -9,6 +9,8 @@ SafetySnapshot {
     epoch,
     last_voted_round,
     preferred_round,
+    lock_qc,      // the verified QC at preferred_round (genesis while 0)
+    lock_block,   // the block lock_qc certifies, when held
 }
 ```
 
@@ -17,9 +19,29 @@ snapshot epoch matches the initialized epoch. This prevents double voting and
 lock regression across crashes. The Host MUST use an atomic replacement and
 force-to-durable-storage procedure appropriate to its platform.
 
-The block tree and `high_qc` are not part of the minimal safety snapshot. They
-are reconstructed from finalized storage, a verified commit certificate and
-block synchronization. A durable tip restore MUST verify its linked commit
+The lock certificate and its block are restored with `restore_lock`, after the
+durable tip. The certificate is what keeps every validator that voted the
+child of a finalized block reporting at least that block's round after a
+restart. The restored QC must be at the restored lock round and verify; it
+becomes `high_qc` when higher and moves the round past it. A durable tip whose
+commit QC is at or above the lock round supplies the certificate instead. The
+Host MUST stop when the certificate cannot be restored: until the core holds a
+certificate at its lock round it emits no vote, timeout or proposal and no
+safety snapshot. Its block is taken
+from the snapshot or from the restored tree, and is installed when its parent
+is known.
+
+A Host SHOULD durably keep every block it votes for, with its uncommitted
+ancestors and their bodies, before the vote leaves, until the block is
+finalized, and hand those blocks back with `restore_uncommitted_block` (parents
+first) between `restore_committed_tip` and `restore_lock`. Otherwise, when the
+lock certifies a block more than one block above the durable tip and every
+validator restarts, no validator holds the blocks needed to extend the lock.
+Every certified block has at least `f + 1` honest voters, so with this rule at
+least that many validators restore it and serve it to the others.
+
+The rest of the block tree is reconstructed from finalized storage, a verified
+commit certificate and block synchronization. A durable tip restore MUST verify its linked commit
 certificate before mutating the core.
 
 ## Synchronization
@@ -76,6 +98,5 @@ using jailing MUST replay the necessary finalized history and restore jailed
 state separately until a later checkpoint version carries it.
 
 Consumed-evidence and equivocation retention also require Host persistence and
-replay. Timeout certificates remain secp256k1 even when quorum certificates use
-BLS. These limitations are release-visible and must not be hidden by Host
+replay. These limitations are release-visible and must not be hidden by Host
 integration claims.

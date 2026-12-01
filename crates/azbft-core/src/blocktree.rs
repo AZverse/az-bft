@@ -95,7 +95,7 @@ mod tests {
             parent_qc: QuorumCert {
                 block_id: Hash([pr as u8; 32]),
                 round: Round(pr),
-                agg: AggSig::default(),
+                agg: BlsAgg::empty(),
             },
             payload_hash: Hash([payload; 32]),
             author: NodeId::default(),

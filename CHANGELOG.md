@@ -5,7 +5,68 @@ Semantic Versioning for source releases, including prerelease identifiers.
 
 ## [Unreleased]
 
+### Changed (wire format; requires a new genesis)
+
+- Every certificate is a BLS12-381 aggregate over a signer bitmap of validator
+  indices; the secp256k1 aggregate (`AggSig::Secp`) and the `AggSig` enum are
+  removed, as is `AggScheme`. Every validator-set member must carry a BLS key
+  with a valid proof of possession (`verify_vset_pops` no longer skips members
+  without one).
+- Timeouts are signed with the BLS vote key over
+  `TimeoutInfo { epoch, round, high_qc_round, high_tip_round }`
+  (`high_tip_round` reserved, 0). A `TimeoutCert` groups its signers by signed
+  statement, carries one aggregate, and its `high_qc` must certify the highest
+  reported round.
+- A proposal justified by a timeout certificate must extend a QC whose round is
+  at least the certificate's highest reported high-QC round.
+- Vote, timeout, proposal and operator-reconfiguration signatures bind the
+  chain's genesis hash. `ConsensusCore::with_signer*` and the standalone
+  verifiers (`verify_commit_cert`, `verify_checkpoint`,
+  `verify_equivocation_proof`, `verify_reconfig_authorized`, ...) take it.
+- The persisted lock (`preferred_round`) is the highest round of a verified QC
+  (was the parent round of the highest certified block).
+- `Signer` gains `sign_bls(domain, msg)` and `bls_public_key()` (replacing
+  `sign_bls_vote`). A core whose validator set fails the proof-of-possession
+  check, or whose vote key is not its registered key, emits no signed output
+  (`ConsensusCore::signing_blocked`).
+- Vote and timeout signatures are verified optimistically in batches when a
+  threshold decision depends on them; invalid signatures are dropped.
+- Timeout-certificate verification leaves out groups whose aggregate public key
+  is the identity (validators whose secret keys sum to zero); such a group's
+  signatures must sum to the identity. A node verifies each timeout
+  certificate it forms before adopting it.
+- `SafetySnapshot` also carries `lock_qc` (the QC that set `preferred_round`)
+  and `lock_block` (the block it certifies, when held). Hosts persist them with
+  the watermarks and restore them with `ConsensusCore::restore_lock` after
+  `restore_committed_tip`, so validators can make progress after a restart that
+  loses every in-memory certificate. `restore_committed_tip` no longer lowers a
+  higher `high_qc` or round, and takes the lock certificate from its commit QC
+  when that is at or above the restored lock round. `restore_lock` refuses the
+  genesis QC or a certificate below the restored lock round unless the core
+  already holds one at that round, and takes the locked block from the restored
+  tree when the snapshot does not carry it. Until the lock certificate is held
+  (`ConsensusCore::lock_certificate_missing`), the core emits no signed output
+  and no `Command::Persist`.
+- A proposal justified by a timeout certificate is voted when its parent QC
+  reaches the certificate's highest reported round, even below the voter's
+  lock.
+- `verify_vset_pops` also requires the members' BLS keys to be distinct.
+- `verify_batch_same_message` weights each entry with a 64-bit scalar derived
+  from the message and all entries, and group-checks each signature.
+- `verify_app_hash_cert_v1` takes an `AppHashCertScope` (chain id, genesis
+  hash, epoch) and checks the statement against it.
+- `AppHashStatementV1` binds the chain's genesis hash (`genesis_hash`).
+- Devnet transcripts carry the chain hash (transcript version 2).
+
 ### Added
+
+- `ConsensusCore::restore_uncommitted_block` and
+  `azbft_safety::SafetyRules::make_vote_justified`.
+
+- `azbft_crypto::bls::{aggregate_verify_distinct, verify_batch_same_message}`,
+  `azbft_crypto::aggregator::{aggregate, aggregate_timeout_cert,
+  verify_timeout_cert}` and test identities in `azbft_crypto::test_keys`
+  (`insecure-test-keys`).
 
 - Execution-owned validator sets. After
   `ConsensusCore::set_execution_reconfig_from(h)`, a reconfiguration in a block

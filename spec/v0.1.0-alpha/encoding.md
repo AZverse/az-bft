@@ -13,14 +13,19 @@ A `NodeId` is the first 20 bytes of `BLAKE3(secp256k1_public_key_bytes)`.
 
 ## Identifiers and inner digests
 
-For a Borsh-serializable value `x`:
+For a Borsh-serializable value `x`, and `chain` the 32-byte genesis hash of
+the chain:
 
 ```text
-blake3_id(x) = BLAKE3(BORSH(x))
-block_id     = blake3_id(Block)
-vote_digest  = blake3_id((block_id, round))
-timeout_digest = blake3_id((epoch, round))
+blake3_id(x)   = BLAKE3(BORSH(x))
+block_id       = blake3_id(Block)
+vote_digest    = blake3_id((chain, epoch, block_id, round))
+timeout_digest = blake3_id((chain, TimeoutInfo))
+TimeoutInfo    = { epoch: u64, round: Round, high_qc_round: Round,
+                   high_tip_round: Round }
 ```
+
+`high_tip_round` is reserved and MUST be `0` in this protocol version.
 
 The block identifier therefore commits to header version, height, timestamp,
 epoch, round, parent QC, payload hash, author and optional reconfiguration.
@@ -50,36 +55,51 @@ secp256k1 signatures are deterministic ECDSA signatures over that 32-byte
 prehash. BLS signatures use BLS12-381 min-pk with signatures in G2 and apply the
 same domain-separated message bytes through the implementation's fixed ciphersuite.
 
+A validator holds a secp256k1 identity key (its `NodeId`, proposals) and a
+BLS12-381 vote key (votes, timeouts and application-hash votes).
+
 ## Signed preimages
 
-- Proposal: `BORSH(Proposal)` in the Proposal domain.
-- Vote and QC contribution: the 32 raw bytes of `vote_digest(block_id, round)`
-  in the Vote domain.
-- Timeout and TC contribution: the 32 raw bytes of
-  `timeout_digest(epoch, round)` in the Timeout domain.
-- Reconfiguration: the canonical next validator set and epoch, plus the jail
-  record when present, in the Reconfiguration domain.
+- Proposal (secp256k1 identity key): `BORSH((chain, Proposal))` in the
+  Proposal domain.
+- Vote and QC contribution (BLS vote key): the 32 raw bytes of
+  `vote_digest(chain, epoch, block_id, round)` in the Vote domain.
+- Timeout and TC contribution (BLS vote key): the 32 raw bytes of
+  `timeout_digest(chain, TimeoutInfo)` in the Timeout domain.
+- Reconfiguration (operator keys): `BORSH((chain, next_set, epoch))`, or
+  `BORSH((chain, next_set, epoch, jail))` when a jail record is present, in the
+  Reconfiguration domain.
 - Application-hash statements: their canonical statement bytes in the
   Application-hash domain.
 
-A signature from one domain MUST NOT verify in another domain.
+A signature from one domain MUST NOT verify in another domain, and a signature
+bound to one genesis hash MUST NOT verify on another chain.
 
 ## Certificate encoding
 
-`AggSig` is a Borsh enum:
+Every certificate is a BLS12-381 aggregate. A signer set is a `SignerBitmap`:
+a byte vector over the indices of the validator set's members (sorted by
+`NodeId`), bit `i` being bit `i mod 8` of byte `i div 8`. Its only valid
+encoding for a set of `n` members has exactly `ceil(n / 8)` bytes and no bit at
+or above `n`.
 
-- discriminant `0`: `Secp`, a strictly ascending list of distinct
-  `(NodeId, signature_bytes)` entries;
-- discriminant `1`: `Bls`, one 96-byte compressed aggregate signature and a
-  strictly ascending distinct signer list.
+- `BlsAgg { agg_sig: [u8; 96], signers: SignerBitmap }` carries one aggregate
+  over a single message (QCs and application-hash certificates). Verification
+  requires a canonical bitmap, quorum stake and one fast-aggregate-verify.
+- `TimeoutCert { epoch, round, groups: Vec<TcGroup>, agg_sig: [u8; 96],
+  high_qc }` with `TcGroup { high_qc_round, high_tip_round, signers }`. Groups
+  are non-empty, strictly ascending by `(high_qc_round, high_tip_round)` and
+  pairwise disjoint; every statement has `high_qc_round < round` and
+  `high_tip_round = 0`; the union holds quorum stake; `agg_sig` verifies as one
+  aggregate over each group's distinct `timeout_digest`; and `high_qc` is a
+  valid QC (or the genesis QC) whose round equals the largest `high_qc_round`.
 
-QC verification selects the scheme from this encoded variant and requires
-quorum stake. A BLS member public key is a 48-byte compressed key and its
-proof-of-possession is a 96-byte signature. A missing or invalid PoP prevents
-validator-set adoption.
+A member public key is a 48-byte compressed key and its proof of possession is
+a 96-byte signature. Every member of an adopted validator set MUST carry a BLS
+key with a valid proof of possession; a set that does not is rejected.
 
-`v0.1.0-alpha` timeout votes and TCs are always secp256k1. Changing the TC scheme
-or any canonical bytes above requires a versioned compatibility disclosure.
+Changing any canonical bytes above requires a versioned compatibility
+disclosure.
 
 ## Header version
 

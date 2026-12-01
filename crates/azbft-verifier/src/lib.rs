@@ -50,12 +50,13 @@ pub fn decode_transcript(bytes: &[u8]) -> Result<DevnetTranscript, VerifyError> 
 
 /// Verify one strict adjacent-round two-chain commit.
 pub fn verify_commit(
+    chain: &Hash,
     block: &Block,
     child: &Block,
     commit_qc: &QuorumCert,
     validator_set: &ValidatorSet,
 ) -> Result<(), VerifyError> {
-    verify_linked_commit(block, child, commit_qc, validator_set)?;
+    verify_linked_commit(chain, block, child, commit_qc, validator_set)?;
     if child.round.0 != block.round.0.saturating_add(1) {
         return Err(VerifyError::InvalidCommitProof { index: 0 });
     }
@@ -99,7 +100,12 @@ pub fn verify_transcript(
                 || record.block.parent_qc.round != parent.block.round
                 || verify_agg(
                     &record.block.parent_qc.agg,
-                    &vote_digest(&parent.block.id(), parent.block.round),
+                    &vote_digest(
+                        &transcript.chain,
+                        parent.block.epoch,
+                        &parent.block.id(),
+                        parent.block.round,
+                    ),
                     Domain::Vote,
                     &transcript.validator_set,
                 )
@@ -113,6 +119,7 @@ pub fn verify_transcript(
 
         let proof_result = if record.two_chain {
             verify_commit(
+                &transcript.chain,
                 &record.block,
                 &record.certificate.child,
                 &record.certificate.commit_qc,
@@ -120,6 +127,7 @@ pub fn verify_transcript(
             )
         } else {
             verify_linked_commit(
+                &transcript.chain,
                 &record.block,
                 &record.certificate.child,
                 &record.certificate.commit_qc,
@@ -143,6 +151,7 @@ pub fn verify_transcript(
 }
 
 fn verify_linked_commit(
+    chain: &Hash,
     block: &Block,
     child: &Block,
     commit_qc: &QuorumCert,
@@ -159,14 +168,14 @@ fn verify_linked_commit(
     }
     if verify_agg(
         &commit_qc.agg,
-        &vote_digest(&child.id(), child.round),
+        &vote_digest(chain, child.epoch, &child.id(), child.round),
         Domain::Vote,
         validator_set,
     )
     .is_err()
         || verify_agg(
             &child.parent_qc.agg,
-            &vote_digest(&block.id(), block.round),
+            &vote_digest(chain, block.epoch, &block.id(), block.round),
             Domain::Vote,
             validator_set,
         )

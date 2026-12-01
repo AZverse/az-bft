@@ -5,7 +5,7 @@
 //! `(height, app_hash)` forms an [`AppHashCert`]. Conflicting app hashes at the
 //! same height are detectable execution divergence.
 
-use crate::cert::AggSig;
+use crate::cert::BlsAgg;
 use crate::ids::{blake3_id, Hash, NodeId};
 use crate::validator::ValidatorSet;
 use borsh::{BorshDeserialize, BorshSerialize};
@@ -30,11 +30,15 @@ pub struct AppHashCert {
     pub voters: Vec<NodeId>,
 }
 
-/// Portable statement of an execution-state commitment, bound to its historical
-/// validator set. This is additive to the driver-only AppHash messages above.
+/// Portable statement of an execution-state commitment, bound to its chain
+/// (chain id and genesis hash) and its historical validator set. This is
+/// additive to the driver-only AppHash messages above.
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
 pub struct AppHashStatementV1 {
     pub chain_id: u64,
+    /// The chain's genesis hash, so a statement signed on one network is not
+    /// valid on another that reuses the chain id and validator keys.
+    pub genesis_hash: Hash,
     pub epoch: u64,
     pub validator_set_hash: Hash,
     pub height: u64,
@@ -58,7 +62,7 @@ pub struct AppHashVoteV1 {
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
 pub struct AppHashCertV1 {
     pub statement: AppHashStatementV1,
-    pub agg: AggSig,
+    pub agg: BlsAgg,
 }
 
 /// Maximum certificates an app-hash retrieval response may carry.

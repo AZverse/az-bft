@@ -1,6 +1,6 @@
 use azbft_types::{
-    Block, ConsensusMessage, Hash, NodeId, Proposal, QuorumCert, Round, Signed, Timeout, Vote,
-    BLOCK_HEADER_VERSION_V2,
+    Block, ConsensusMessage, Hash, NodeId, Proposal, QuorumCert, Round, Signed, Timeout,
+    TimeoutInfo, Vote, BLOCK_HEADER_VERSION_V2,
 };
 
 fn sample_block() -> Block {
@@ -38,8 +38,12 @@ fn consensus_messages_round_trip_without_host_envelopes() {
         }),
         ConsensusMessage::Timeout(Signed {
             inner: Timeout {
-                epoch: 0,
-                round: Round(2),
+                info: TimeoutInfo {
+                    epoch: 0,
+                    round: Round(2),
+                    high_qc_round: Round(0),
+                    high_tip_round: Round(0),
+                },
                 high_qc: QuorumCert::genesis(),
                 sender: NodeId([6; 20]),
             },

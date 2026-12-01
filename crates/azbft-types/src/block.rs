@@ -172,7 +172,7 @@ mod tests {
         let qc = QuorumCert {
             block_id: Hash::default(),
             round: Round(0),
-            agg: AggSig::default(),
+            agg: BlsAgg::empty(),
         };
         let b1 = Block {
             header_version: BLOCK_HEADER_VERSION_V2,

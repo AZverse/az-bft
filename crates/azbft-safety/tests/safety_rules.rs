@@ -1,5 +1,5 @@
 use azbft_safety::SafetyRules;
-use azbft_types::{AggSig, Block, Hash, NodeId, QuorumCert, Round, BLOCK_HEADER_VERSION_V2};
+use azbft_types::{Block, BlsAgg, Hash, NodeId, QuorumCert, Round, BLOCK_HEADER_VERSION_V2};
 
 fn block(round: u64, parent_round: u64) -> Block {
     Block {
@@ -11,7 +11,7 @@ fn block(round: u64, parent_round: u64) -> Block {
         parent_qc: QuorumCert {
             block_id: Hash([parent_round as u8; 32]),
             round: Round(parent_round),
-            agg: AggSig::default(),
+            agg: BlsAgg::empty(),
         },
         payload_hash: Hash([round as u8; 32]),
         author: NodeId([1; 20]),
@@ -27,7 +27,7 @@ fn safety_rules_prevent_double_vote_and_locked_parent_regression() {
     assert!(rules.make_vote(&block(1, 0), voter).is_some());
     assert!(rules.make_vote(&block(1, 0), voter).is_none());
 
-    rules.update_on_qc_parent_round(Round(5));
+    rules.observe_qc_round(Round(5));
     assert!(rules.make_vote(&block(7, 4), voter).is_none());
     assert!(rules.make_vote(&block(7, 5), voter).is_some());
 }

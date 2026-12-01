@@ -7,7 +7,7 @@
 use crate::block::Block;
 use crate::cert::QuorumCert;
 use crate::evidence::EquivocationProof;
-use crate::ids::NodeId;
+use crate::ids::{Hash, NodeId};
 use crate::validator::ValidatorSet;
 use borsh::{BorshDeserialize, BorshSerialize};
 
@@ -43,21 +43,23 @@ pub struct Reconfig {
 ///   - replay across epochs (epoch field),
 ///   - swap to a different set (next_set field),
 ///   - tampering with jail terms after signing (jail field).
-pub fn reconfig_signing_bytes(next_set: &ValidatorSet, epoch: u64) -> Vec<u8> {
+///   - replay on another chain (`chain`, the genesis hash).
+pub fn reconfig_signing_bytes(chain: &Hash, next_set: &ValidatorSet, epoch: u64) -> Vec<u8> {
     // Reconfigurations without jail terms use the original canonical form.
     // Jail-aware callers use `reconfig_signing_bytes_jail`.
-    borsh::to_vec(&(next_set, epoch)).expect("borsh")
+    borsh::to_vec(&(chain, next_set, epoch)).expect("borsh")
 }
 
 /// Canonical bytes an operator signs for a jail/return reconfig.
 /// Includes the `jail` field so a signed jail reconfig cannot have its
 /// `until_epoch` silently bumped or its `offender` swapped.
 pub fn reconfig_signing_bytes_jail(
+    chain: &Hash,
     next_set: &ValidatorSet,
     epoch: u64,
     jail: &Option<JailRecord>,
 ) -> Vec<u8> {
-    borsh::to_vec(&(next_set, epoch, jail)).expect("borsh")
+    borsh::to_vec(&(chain, next_set, epoch, jail)).expect("borsh")
 }
 
 /// M-of-N operator authority configured as a chain constant.
@@ -221,9 +223,12 @@ mod tests {
             offender: NodeId([9; 20]),
             until_epoch: 5,
         };
-        let plain = reconfig_signing_bytes(&vs, epoch);
-        let jail_some = reconfig_signing_bytes_jail(&vs, epoch, &Some(jr));
-        let jail_none = reconfig_signing_bytes_jail(&vs, epoch, &None);
+        let chain = crate::Hash([7; 32]);
+        let plain = reconfig_signing_bytes(&chain, &vs, epoch);
+        let jail_some = reconfig_signing_bytes_jail(&chain, &vs, epoch, &Some(jr.clone()));
+        let jail_none = reconfig_signing_bytes_jail(&chain, &vs, epoch, &None);
+        let other_chain = reconfig_signing_bytes_jail(&crate::Hash([8; 32]), &vs, epoch, &Some(jr));
+        assert_ne!(jail_some, other_chain, "the genesis hash is bound");
         // jail=Some(...) must differ from plain form AND from jail=None form.
         assert_ne!(plain, jail_some, "jail sig bytes must differ from plain");
         assert_ne!(jail_none, jail_some, "jail=None vs jail=Some must differ");

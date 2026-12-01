@@ -65,7 +65,7 @@ impl ConsensusCore {
             }
             verify_agg(
                 &blocks[0].parent_qc.agg,
-                &vote_digest(&anchor.id(), anchor.round),
+                &vote_digest(&self.chain, self.epoch, &anchor.id(), anchor.round),
                 Domain::Vote,
                 &self.vset,
             )
@@ -116,7 +116,12 @@ impl ConsensusCore {
             }
             verify_agg(
                 &certificate.agg,
-                &vote_digest(&certificate.block_id, certificate.round),
+                &vote_digest(
+                    &self.chain,
+                    self.epoch,
+                    &certificate.block_id,
+                    certificate.round,
+                ),
                 Domain::Vote,
                 &self.vset,
             )

@@ -1,19 +1,20 @@
 use azbft_crypto::domain::Domain;
 use azbft_types::evidence::EquivocationProof;
 use azbft_types::{
-    operator_multisig_decode, reconfig_signing_bytes, reconfig_signing_bytes_jail, OperatorSet,
-    Reconfig, ValidatorSet,
+    operator_multisig_decode, reconfig_signing_bytes, reconfig_signing_bytes_jail, Hash,
+    OperatorSet, Reconfig, ValidatorSet,
 };
 use std::collections::BTreeSet;
 
 /// True iff `p` is a valid equivocation: same (voter, epoch, round), different
-/// block_id, canonical order, and BOTH signatures verify under the voter's key.
+/// block_id, canonical order, and BOTH BLS vote signatures verify under the
+/// voter's vote key for the chain whose genesis hash is `chain`.
 ///
 /// Replay handling is intentionally outside this pure cryptographic verifier.
 /// `ConsensusCore` records committed evidence by `(voter, epoch, round)` and
 /// rejects later reconfiguration proposals that reuse a consumed act. Hosts
 /// must preserve that derived ledger across epoch changes and recovery.
-pub fn verify_equivocation_proof(p: &EquivocationProof, vset: &ValidatorSet) -> bool {
+pub fn verify_equivocation_proof(chain: &Hash, p: &EquivocationProof, vset: &ValidatorSet) -> bool {
     let (a, b) = (&p.vote_a.inner, &p.vote_b.inner);
     if a.voter != b.voter || a.epoch != b.epoch || a.round != b.round {
         return false;
@@ -24,36 +25,26 @@ pub fn verify_equivocation_proof(p: &EquivocationProof, vset: &ValidatorSet) -> 
     if a.block_id > b.block_id {
         return false; // must be canonical order
     }
-    let Some(pk) = vset.pubkey_of(&a.voter).map(|p| p.to_vec()) else {
+    let Some(pk) = vset
+        .bls_pubkey_of(&a.voter)
+        .and_then(azbft_crypto::bls::BlsPublicKey::from_bytes)
+    else {
         return false;
     };
-    azbft_crypto::keypair::verify(
-        Domain::Vote,
-        &azbft_types::vote_digest(&a.block_id, a.round).0,
-        &p.vote_a.sig,
-        &pk,
-    ) && azbft_crypto::keypair::verify(
-        Domain::Vote,
-        &azbft_types::vote_digest(&b.block_id, b.round).0,
-        &p.vote_b.sig,
-        &pk,
-    )
+    let verifies = |vote: &azbft_types::Vote, sig: &[u8]| {
+        azbft_crypto::bls::BlsSignature::from_bytes(sig).is_some_and(|sig| {
+            azbft_crypto::bls::bls_verify(
+                Domain::Vote,
+                &azbft_types::vote_digest(chain, vote.epoch, &vote.block_id, vote.round).0,
+                &sig,
+                &pk,
+            )
+        })
+    };
+    verifies(a, &p.vote_a.sig) && verifies(b, &p.vote_b.sig)
 }
 
-/// Gate for reconfig blocks: any carried evidence must be valid AND justify a
-/// legitimate punishment in this reconfig. Accepted punishment forms:
-///
-/// 1. **Removal**: the offender is in `current` but NOT in `next_set`.
-/// 2. **Stake slash**: the offender is in BOTH `current` AND `next_set`,
-///    but `next_set` carries a strictly smaller stake for that offender than
-///    `current` does. This is the new slash branch — the offender stays in the
-///    validator set but their economic weight is reduced.
-///
-/// Empty evidence passes this evidence-only helper; the caller separately requires
-/// operator authorization for an ordinary reconfiguration.
-/// Invalid/forged evidence, evidence against a non-member, or evidence where
-/// the offender's stake was NOT actually reduced → returns false.
-pub fn verify_removal_justified(current: &ValidatorSet, rc: &Reconfig) -> bool {
+pub fn verify_removal_justified(chain: &Hash, current: &ValidatorSet, rc: &Reconfig) -> bool {
     for p in &rc.evidence {
         let voter = p.vote_a.inner.voter;
         // Offender must be a current member.
@@ -76,7 +67,7 @@ pub fn verify_removal_justified(current: &ValidatorSet, rc: &Reconfig) -> bool {
         if !justified {
             return false; // neither removed nor slashed — irrelevant evidence
         }
-        if !verify_equivocation_proof(p, current) {
+        if !verify_equivocation_proof(chain, p, current) {
             return false; // invalid/forged equivocation proof
         }
     }
@@ -168,6 +159,7 @@ fn only_offenders_changed(current: &ValidatorSet, rc: &Reconfig) -> bool {
 ///   every punished validator (removed OR stake-slashed) is covered by at
 ///   least one proof in the evidence list.
 pub fn verify_reconfig_authorized(
+    chain: &Hash,
     current: &ValidatorSet,
     rc: &Reconfig,
     epoch: u64,
@@ -190,9 +182,9 @@ pub fn verify_reconfig_authorized(
         // recorded acts are always ones this reconfig actually punished.
         if rc.evidence.is_empty() {
             let msg = if rc.jail.is_some() {
-                reconfig_signing_bytes_jail(&rc.next_set, epoch, &rc.jail)
+                reconfig_signing_bytes_jail(chain, &rc.next_set, epoch, &rc.jail)
             } else {
-                reconfig_signing_bytes(&rc.next_set, epoch)
+                reconfig_signing_bytes(chain, &rc.next_set, epoch)
             };
             if verify_operator_multisig(operator_set, &msg, sig) {
                 return true;
@@ -211,7 +203,7 @@ pub fn verify_reconfig_authorized(
         && !rc.next_set.is_empty()
         && !rc.evidence.is_empty()
         && only_offenders_changed(current, rc)
-        && verify_removal_justified(current, rc)
+        && verify_removal_justified(chain, current, rc)
     {
         // A member is "punished" if:
         //   (a) removed: in current but not in next_set.

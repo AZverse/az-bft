@@ -22,12 +22,17 @@ pub struct CommittedBlock {
 }
 
 /// A durable snapshot of the safety-critical state a node must persist before
-/// emitting any message that depends on it. Persisting `{epoch,
-/// last_voted_round, preferred_round}` is the necessary-and-sufficient quantity
-/// for cross-crash safety. Restoring these monotone watermarks prevents both
-/// double voting and lock violations. `high_qc` and the block tree are
-/// deliberately excluded because they are
-/// re-synced (block sync), keeping this the minimal safety slice.
+/// emitting any message that depends on it.
+///
+/// `{epoch, last_voted_round, preferred_round}` are the safety watermarks:
+/// restoring them prevents double voting and lock violations across a crash.
+/// `lock_qc` is the verified QC that set `preferred_round`, and `lock_block`
+/// the block it certifies when this node held it. They are needed for
+/// liveness: after a restart that loses every in-memory certificate (for
+/// example a whole-cluster restart), a node must still be able to report, and
+/// build on, the certificate its lock refers to — otherwise every proposal it
+/// could see extends a lower QC, which its own lock refuses. Restore them with
+/// [`ConsensusCore::restore_lock`](crate::ConsensusCore::restore_lock).
 ///
 /// borsh-serializable so the driver can atomically write it to a small file
 /// (no RocksDB) and `load` it back on startup.
@@ -36,6 +41,10 @@ pub struct SafetySnapshot {
     pub epoch: u64,
     pub last_voted_round: Round,
     pub preferred_round: Round,
+    /// The QC at `preferred_round` (the genesis QC while the lock is 0).
+    pub lock_qc: QuorumCert,
+    /// The block `lock_qc` certifies, if this node held it when locking.
+    pub lock_block: Option<Block>,
 }
 
 /// Immutable leader context chosen before external proposal preparation.

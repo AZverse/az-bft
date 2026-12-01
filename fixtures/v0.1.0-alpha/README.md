@@ -33,14 +33,20 @@ cargo run -p azbft-cli --bin azbft -- \
 All `.borsh` files use the canonical encoding defined by the versioned protocol
 specification.
 
-- `validator-set.borsh`: four equal-stake secp256k1 test validators; quorum 3.
+- `validator-set.borsh`: four equal-stake test validators, each with a secp256k1
+  identity key and a BLS12-381 vote key with proof of possession; quorum 3.
 - `vote.borsh`, `vote-digest.bin`, `vote-signature.bin`: one canonical vote, its
-  round-binding digest and the domain-separated signature by validator 1.
+  chain-, epoch- and round-binding digest and the BLS signature by validator 1.
+  Standalone vectors are bound to the genesis hash `chain_genesis_hash` in
+  `MANIFEST.txt`; the transcripts carry their own.
 - `qc-valid.borsh`: three-of-four vote quorum for round 7.
 - `qc-invalid-below-quorum.borsh`: two-of-four signatures and expected rejection.
-- `tc-valid-epoch-0.borsh`: three-of-four timeout quorum for epoch 0, round 9.
+- `tc-valid-epoch-0.borsh`: three-of-four timeout quorum for epoch 0, round 9,
+  each signer reporting the round-7 QC.
 - `tc-invalid-below-quorum-epoch-0.borsh`: two-of-four timeout signatures and
   expected rejection.
+- `tc-invalid-lower-high-qc-epoch-0.borsh`: the valid certificate presenting the
+  genesis QC instead of the round-7 QC its signers reported; expected rejection.
 - `equivocation-proof.borsh`: two valid conflicting round-11 votes by validator 1.
 - `reconfiguration-evidence-removal.borsh`: removal of validator 1 justified by
   that equivocation proof, without operator authorization.
