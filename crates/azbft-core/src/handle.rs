@@ -1396,12 +1396,21 @@ impl ConsensusCore {
         })
         .is_ok();
         if ok {
-            if self.verified_tips.len() >= VERIFIED_TIP_CACHE {
-                self.verified_tips.pop_front();
-            }
-            self.verified_tips.push_back(id);
+            self.remember_verified_tip(tip);
         }
         ok
+    }
+
+    /// Record a tip encoding as verified (bounded FIFO).
+    pub(crate) fn remember_verified_tip(&mut self, tip: &Tip) {
+        let id = blake3_id(tip);
+        if self.verified_tips.contains(&id) {
+            return;
+        }
+        if self.verified_tips.len() >= VERIFIED_TIP_CACHE {
+            self.verified_tips.pop_front();
+        }
+        self.verified_tips.push_back(id);
     }
 
     /// Verify a timeout certificate of this epoch completely (as

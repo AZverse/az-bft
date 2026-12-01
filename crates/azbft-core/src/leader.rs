@@ -157,6 +157,10 @@ impl ConsensusCore {
             &tip_signing_bytes(&self.chain, self.epoch, &block.id()),
         );
         let prop = Proposal::fresh(block, author_sig, fresh, last_round_tc);
+        // Built from this node's verified parent QC and justification and
+        // signed by it: remember the tip as verified, so the proposal's own
+        // delivery does not check the signature again.
+        self.remember_verified_tip(&prop.tip);
         self.broadcast_proposal(prop, &mut out);
         out
     }
