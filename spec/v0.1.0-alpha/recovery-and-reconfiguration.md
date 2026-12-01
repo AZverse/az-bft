@@ -23,7 +23,11 @@ The lock certificate and its block are restored with `restore_lock`, after the
 durable tip. The certificate is what keeps every validator that voted the
 child of a finalized block reporting at least that block's round after a
 restart. The restored QC must be at the restored lock round and verify; it
-becomes `high_qc` when higher and moves the round past it. Its block is taken
+becomes `high_qc` when higher and moves the round past it. A durable tip whose
+commit QC is at or above the lock round supplies the certificate instead. The
+Host MUST stop when the certificate cannot be restored: until the core holds a
+certificate at its lock round it emits no vote, timeout or proposal and no
+safety snapshot. Its block is taken
 from the snapshot or from the restored tree, and is installed when its parent
 is known.
 

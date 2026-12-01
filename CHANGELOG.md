@@ -40,9 +40,13 @@ Semantic Versioning for source releases, including prerelease identifiers.
   the watermarks and restore them with `ConsensusCore::restore_lock` after
   `restore_committed_tip`, so validators can make progress after a restart that
   loses every in-memory certificate. `restore_committed_tip` no longer lowers a
-  higher `high_qc` or round. `restore_lock` refuses a certificate below the
-  restored lock round and takes the locked block from the restored tree when
-  the snapshot does not carry it.
+  higher `high_qc` or round, and takes the lock certificate from its commit QC
+  when that is at or above the restored lock round. `restore_lock` refuses the
+  genesis QC or a certificate below the restored lock round unless the core
+  already holds one at that round, and takes the locked block from the restored
+  tree when the snapshot does not carry it. Until the lock certificate is held
+  (`ConsensusCore::lock_certificate_missing`), the core emits no signed output
+  and no `Command::Persist`.
 - A proposal justified by a timeout certificate is voted when its parent QC
   reaches the certificate's highest reported round, even below the voter's
   lock.
