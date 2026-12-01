@@ -58,6 +58,49 @@ impl Jump {
 }
 
 #[test]
+fn a_timeout_linkage_requires_the_same_branch_and_an_exact_terminal_commit() {
+    use crate::opportunity::interval::OrdinaryFinalityPath;
+
+    let j = jump();
+    let target = j.parent;
+    let linkage = CommitCert {
+        block: target.clone(),
+        child: j.proof.block.clone(),
+        commit_qc: j.proof.child.parent_qc.clone(),
+    };
+    assert!(!crate::verify_commit_cert(&linkage, &j.net.set));
+    let pair = [linkage.clone(), j.proof.clone()];
+    let proves = |rows: &[CommitCert]| {
+        OrdinaryFinalityPath::verify(rows, &j.net.set, &target, 2)
+            .is_ok_and(|proof| proof.is_for(&target, &j.net.set))
+    };
+    assert!(proves(&pair));
+    let zero = OpportunityFold::recorded_genesis(GENESIS, ChainAnchorV2::default(), &j.net.set).unwrap();
+    let ancestry = OrdinaryFinalityPath::verify(&pair, &j.net.set, &target, 2).unwrap();
+    let scanned = finish(Scan::start_recorded_ancestor(
+        &zero, &j.net.set, zero.cursor(), target.id(), None, &pair[0], None, &ancestry,
+    ).unwrap(), 1);
+    assert_eq!(scanned.cursor(), j.one.cursor());
+    assert!(Scan::start_recorded(
+        &zero, &j.net.set, zero.cursor(), target.id(), None, &pair[0], None,
+    ).is_err());
+    assert!(!proves(&pair[..1]), "a QC is not a terminal two-chain");
+    assert!(OrdinaryFinalityPath::verify(&pair, &j.net.set, &target, 1).is_err());
+    assert!(OrdinaryFinalityPath::verify(&pair, &j.net.set, &j.proof.block, 2).is_err());
+    assert!(OrdinaryFinalityPath::verify(&pair, &ValidatorSet::new(vec![]), &target, 2).is_err());
+
+    let mut other_branch = j.proof.clone();
+    other_branch.block.payload_hash.0[0] ^= 1;
+    assert!(!proves(&[linkage.clone(), other_branch]));
+    let mut wrong_intermediate_qc = linkage.clone();
+    wrong_intermediate_qc.commit_qc = j.proof.commit_qc.clone();
+    assert!(!proves(&[wrong_intermediate_qc, j.proof.clone()]));
+    let mut unsigned_terminal = j.proof.clone();
+    unsigned_terminal.commit_qc = QuorumCert::genesis();
+    assert!(!proves(&[linkage, unsigned_terminal]));
+}
+
+#[test]
 fn cold_terminal_timeout_is_bound_to_the_exact_certified_history() {
     use crate::opportunity::interval::verify_recorded_terminal_timeout;
 

@@ -3,6 +3,9 @@
 //! is bounded per slice, not per legal interval. No production or wire consumer.
 use super::*;
 use std::num::NonZeroU16;
+
+mod ancestry;
+pub use ancestry::OrdinaryFinalityPath;
 pub mod closing;
 pub use crate::timeout_statement::verify_recorded_terminal_timeout;
 
@@ -49,6 +52,11 @@ pub struct NominalPrefix {
     source: Hash,
 }
 
+enum RetainedProof<'a> {
+    Direct(Option<&'a EpochChangeCert>),
+    Ancestor(&'a OrdinaryFinalityPath<'a>),
+}
+
 impl Scan {
     /// The same nominal interval, driven by retained finality rather than a
     /// mutable live block tree. The caller selects the exact committed row,
@@ -62,7 +70,30 @@ impl Scan {
         cc: &CommitCert,
         last_tc: Option<&TimeoutCert>,
     ) -> Result<Self, Rejected> {
-        Self::start_recorded_inner(base, roster, expected_base, expected_target, previous, cc, last_tc, None)
+        Self::start_recorded_inner(
+            base, roster, expected_base, expected_target, previous, cc, last_tc,
+            RetainedProof::Direct(None),
+        )
+    }
+
+    /// Weighted accounting for an ordinary block finalized by a later
+    /// two-chain. Requires its exact authenticated path in addition to its
+    /// own proposer, parent and terminal timeout checks.
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_recorded_ancestor(
+        base: &OpportunityFold,
+        roster: &ValidatorSet,
+        expected_base: Hash,
+        expected_target: Hash,
+        previous: Option<&Block>,
+        cc: &CommitCert,
+        last_tc: Option<&TimeoutCert>,
+        proof: &OrdinaryFinalityPath<'_>,
+    ) -> Result<Self, Rejected> {
+        Self::start_recorded_inner(
+            base, roster, expected_base, expected_target, previous, cc, last_tc,
+            RetainedProof::Ancestor(proof),
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -74,8 +105,12 @@ impl Scan {
         previous: Option<&Block>,
         cc: &CommitCert,
         last_tc: Option<&TimeoutCert>,
-        closing: Option<&EpochChangeCert>,
+        proof: RetainedProof<'_>,
     ) -> Result<Self, Rejected> {
+        let closing = match proof {
+            RetainedProof::Direct(ecc) => ecc,
+            RetainedProof::Ancestor(_) => None,
+        };
         let n = roster.len();
         if !roster_shape(roster)
             || validator_set_hash(roster) != base.roster
@@ -114,17 +149,25 @@ impl Scan {
         {
             return Err(Rejected::Branch);
         }
-        let adjacent = base.through.0.checked_add(1) == Some(cc.block.round.0);
-        let valid = match (adjacent, last_tc) {
-            (true, None) => crate::timeout_statement::verify_recorded_target(
+        let finality = match proof {
+            RetainedProof::Direct(_) => crate::timeout_statement::verify_recorded_target(
                 base.start_header, roster, previous, cc,
             ),
-            (false, Some(tc)) if bounded_qc(&tc.high_qc, n) => verify_recorded_terminal_timeout(
-                base.genesis, base.start_header, roster, previous, cc, tc,
-            ),
+            RetainedProof::Ancestor(path) => path.covers_row(cc, roster)
+                && crate::timeout_statement::verify_recorded_target_link(
+                    base.start_header, roster, previous, cc,
+                ),
+        };
+        let adjacent = base.through.0.checked_add(1) == Some(cc.block.round.0);
+        let timeout = match (adjacent, last_tc) {
+            (true, None) => true,
+            (false, Some(tc)) if bounded_qc(&tc.high_qc, n) =>
+                crate::timeout_statement::verify_recorded_timeout_binding(
+                    base.genesis, roster, &cc.block, tc,
+                ),
             _ => false,
         };
-        if !valid {
+        if !finality || !timeout {
             return Err(Rejected::Proof);
         }
         if let Some(ecc) = closing {
@@ -325,6 +368,22 @@ impl NominalPrefix {
     ) -> Result<Scan, Rejected> {
         Scan::start_recorded(
             &self.shape, roster, expected_base, expected_target, Some(previous), cc, tc,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_next_recorded_ancestor(
+        &self,
+        roster: &ValidatorSet,
+        expected_base: Hash,
+        expected_target: Hash,
+        previous: &Block,
+        cc: &CommitCert,
+        tc: Option<&TimeoutCert>,
+        proof: &OrdinaryFinalityPath<'_>,
+    ) -> Result<Scan, Rejected> {
+        Scan::start_recorded_ancestor(
+            &self.shape, roster, expected_base, expected_target, Some(previous), cc, tc, proof,
         )
     }
 }

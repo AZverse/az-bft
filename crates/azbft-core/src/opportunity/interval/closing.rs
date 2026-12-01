@@ -86,7 +86,7 @@ impl ClosingScan {
         }
         let scan = Scan::start_recorded_inner(
             &previous.shape, roster, expected_cursor, expected_target, Some(parent), committed,
-            last_tc, Some(ecc),
+            last_tc, RetainedProof::Direct(Some(ecc)),
         )?;
         Ok(Self { scan, ecc: ecc.clone() })
     }

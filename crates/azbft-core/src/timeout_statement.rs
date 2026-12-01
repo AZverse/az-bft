@@ -47,12 +47,20 @@ pub fn verify_recorded_terminal_timeout(
     target: &CommitCert,
     tc: &TimeoutCert,
 ) -> bool {
-    let block = &target.block;
+    verify_recorded_target(genesis_anchor, roster, previous, target)
+        && verify_recorded_timeout_binding(genesis, roster, &target.block, tc)
+}
+
+pub(crate) fn verify_recorded_timeout_binding(
+    genesis: Hash,
+    roster: &ValidatorSet,
+    block: &Block,
+    tc: &TimeoutCert,
+) -> bool {
     let qc = &block.parent_qc;
     tc.round.0.checked_add(1) == Some(block.round.0)
         && qc.round.0.checked_add(1).is_some_and(|next| block.round.0 > next)
         && TimeoutQcRef::from(&tc.high_qc) == TimeoutQcRef::from(qc)
-        && verify_recorded_target(genesis_anchor, roster, previous, target)
         && authenticated_qc(&tc.high_qc, roster)
         && timeout_reports_match(tc, (genesis, validator_set_hash(roster)), block.epoch, roster)
 }
@@ -65,13 +73,26 @@ pub(crate) fn verify_recorded_target(
     previous: Option<&Block>,
     target: &CommitCert,
 ) -> bool {
+    target.block.round.0.checked_add(1) == Some(target.child.round.0)
+        && verify_recorded_target_link(genesis_anchor, roster, previous, target)
+        && crate::verify_commit_cert(target, roster)
+}
+
+/// Check the weighted proposer and independently pinned predecessor. Does not
+/// prove finality by itself: the caller must separately authenticate the row.
+pub(crate) fn verify_recorded_target_link(
+    genesis_anchor: ChainAnchorV2,
+    roster: &ValidatorSet,
+    previous: Option<&Block>,
+    target: &CommitCert,
+) -> bool {
     let block = &target.block;
     let qc = &block.parent_qc;
     if roster.is_empty()
         || roster.len() > 100
         || block.height == 0
         || qc.round >= block.round
-        || block.round.0.checked_add(1) != Some(target.child.round.0)
+        || block.round >= target.child.round
         || block.epoch != target.child.epoch
         || validate_block_header_v2(&target.child, ChainAnchorV2::from_block(block), None).is_err()
         || !authenticated_qc(qc, roster)
@@ -114,7 +135,6 @@ pub(crate) fn verify_recorded_target(
         && target.child.author == expected_child
         && matches!(target.child.parent_qc.agg, AggSig::Bls(_))
         && matches!(target.commit_qc.agg, AggSig::Bls(_))
-        && crate::verify_commit_cert(target, roster)
 }
 
 fn timeout_reports_match(tc: &TimeoutCert, ctx: (Hash, Hash), epoch: u64, vset: &ValidatorSet) -> bool {
