@@ -1,3 +1,4 @@
+use crate::cert::Tip;
 use crate::consensus_message::Signed;
 use crate::vote::Vote;
 use borsh::{BorshDeserialize, BorshSerialize};
@@ -24,6 +25,29 @@ impl EquivocationProof {
                 vote_a: y,
                 vote_b: x,
             }
+        }
+    }
+}
+
+/// Self-contained proof that one member signed two different blocks for the
+/// same round: two tips of the same epoch, round and author with different
+/// block ids, each carrying a valid author signature.
+///
+/// A core detects this when it admits a block whose parent it does not hold
+/// yet, which it does at most once per `(round, author)`.
+#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+pub struct TipEquivocation {
+    pub tip_a: Tip,
+    pub tip_b: Tip,
+}
+
+impl TipEquivocation {
+    /// Canonicalize by block id, like [`EquivocationProof::new`].
+    pub fn new(x: Tip, y: Tip) -> Self {
+        if x.id() <= y.id() {
+            Self { tip_a: x, tip_b: y }
+        } else {
+            Self { tip_a: y, tip_b: x }
         }
     }
 }

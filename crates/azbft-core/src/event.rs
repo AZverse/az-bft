@@ -46,11 +46,14 @@ pub enum Event {
         blocks: Vec<Block>,
         commit_qc: QuorumCert,
     },
-    /// The host added blocks to the tree outside the event path (for example
-    /// with [`ConsensusCore::import_live_ancestors`](crate::ConsensusCore::import_live_ancestors)).
-    /// A leader waiting for the parent of the tip it must re-propose
-    /// re-evaluates its proposal.
-    AncestorsImported,
+    /// Blocks fetched for a [`Command::Fill`](crate::Command::Fill), child
+    /// first: the first block is a block the core asked for and each next one
+    /// is the parent the previous names. The core admits them as certified
+    /// pending blocks and connects what it can; a malformed page is answered
+    /// with [`Command::PeerFault`](crate::Command::PeerFault).
+    AncestorsFetched {
+        blocks: Vec<Block>,
+    },
     /// The host now holds the payload of this block (for example fetched for a
     /// tip it must re-propose). A leader waiting for it re-evaluates.
     PayloadAvailable(Hash),

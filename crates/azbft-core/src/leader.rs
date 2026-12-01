@@ -220,6 +220,11 @@ impl ConsensusCore {
         };
         let fresh_ok = self.fresh_justification(r, &parent).is_some();
         if fresh_ok {
+            // A fresh block needs its parent connected (T2); the fill path
+            // fetches it and the connect cascade re-enters here.
+            if parent.round.0 != 0 && !self.tree.is_connected(&parent.block_id) {
+                return;
+            }
             if self.payload_requested != Some((r, parent.block_id)) {
                 self.payload_requested = Some((r, parent.block_id));
                 out.push(Command::CreatePayload { round: r, parent });
@@ -325,7 +330,7 @@ impl ConsensusCore {
         if !self.tc_verified(tc) {
             return out;
         }
-        self.admit_tip(&tip);
+        self.admit_tip(&tip, &mut out);
         self.process_tc(tc, &mut out);
         if self.round != request.round {
             return out;

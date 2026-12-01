@@ -5,24 +5,48 @@ use crate::invariant::agreement;
 use crate::net::Network;
 use crate::transcript::{DevnetTranscript, TRANSCRIPT_VERSION};
 use crate::{DevnetConfig, DevnetError};
-use azbft_core::Signer;
-use azbft_core::{Command, ConsensusCore, Event};
+use azbft_core::{Command, ConsensusCore, Event, FillOutcome, Signer};
 use azbft_crypto::bls::BlsSecretKey;
 use azbft_crypto::domain::Domain;
 use azbft_crypto::keypair::Keypair;
 use azbft_types::{
-    no_endorsement_digest, ConsensusMessage, FreshCert, Hash, LeaderSchedule, Member,
-    NoEndorsement, NoEndorsementVote, NodeId, Round, Signed, ValidatorSet,
+    blake3_id, no_endorsement_digest, proposal_signing_bytes, tip_signing_bytes, Block,
+    ConsensusMessage, FreshCert, Hash, LeaderSchedule, Member, NoEndorsement, NoEndorsementVote,
+    NodeId, Proposal, Round, Signed, ValidatorSet,
 };
 use rand_chacha::ChaCha8Rng;
 use rand_core::SeedableRng;
 use std::collections::{BTreeMap, BTreeSet};
 
 const BASE_TIMER: u64 = 100;
+/// How long a node waits for a fill page before asking the next peer.
+const FILL_RETRY: u64 = 20;
+/// Fill attempts before a node falls back to committed synchronization.
+const FILL_ATTEMPTS: u32 = 8;
+
+/// What the devnet schedules: a core event, or a step of the host-side fill
+/// service. Most inputs are core events, so they stay inline.
+#[allow(clippy::large_enum_variant)]
+#[derive(Clone, Debug)]
+pub(crate) enum Input {
+    Core(Event),
+    /// The fill of `target` by the receiving node has had no answer.
+    FillRetry {
+        target: Hash,
+        attempt: u32,
+    },
+    /// The receiving node serves `count` ancestors of `target` to
+    /// `requester`.
+    FillServe {
+        requester: usize,
+        target: Hash,
+        count: u16,
+    },
+}
 
 pub(crate) struct World {
     config: DevnetConfig,
-    queue: EventQueue<Event>,
+    queue: EventQueue<Input>,
     nodes: Vec<NodeDriver>,
     network: Network,
     rng: ChaCha8Rng,
@@ -46,6 +70,39 @@ struct RunStats {
     reproposals: BTreeSet<(Round, Hash)>,
     nec_proposals: BTreeSet<(Round, Hash)>,
     round_recoveries: BTreeSet<Round>,
+    fill: FillStats,
+    /// The rounds each validator voted in.
+    votes: BTreeMap<usize, BTreeSet<Round>>,
+}
+
+/// What the fill path did during a run, summed over validators (maxima for
+/// the pending gauges).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FillStats {
+    /// Fill requests sent (first attempts and retries).
+    pub requests: u64,
+    /// Fill pages delivered to a core.
+    pub pages: u64,
+    /// The most blocks one delivered page carried.
+    pub max_page: usize,
+    /// Pages a core refused as malformed.
+    pub peer_faults: u64,
+    /// Times a core asked for committed synchronization instead.
+    pub too_far: u64,
+    /// Committed synchronizations performed.
+    pub syncs: u64,
+    /// Proposals delivered again after their block connected.
+    pub redelivered: u64,
+    /// Distinct-tip equivocations detected while admitting pending blocks.
+    pub tip_equivocations: u64,
+    /// Cores that stopped on a certified invalid block.
+    pub halts: u64,
+    /// The most certified pending blocks one core held.
+    pub max_pending_certified: usize,
+    /// The most uncertified pending blocks one core held.
+    pub max_pending_uncertified: usize,
+    /// The most pending bytes one core held.
+    pub max_pending_bytes: usize,
 }
 
 /// The outcome of a devnet run under a fault.
@@ -62,6 +119,10 @@ pub struct DevnetReport {
     /// more than a third of the validators that are correct, below the last
     /// finalized round, yet not finalized.
     pub dropped_voted_blocks: Vec<(Round, Hash)>,
+    /// What the fill path did.
+    pub fill: FillStats,
+    /// The rounds each validator voted in, by validator index.
+    pub votes: BTreeMap<usize, BTreeSet<Round>>,
 }
 
 impl World {
@@ -185,21 +246,55 @@ impl World {
 
     pub(crate) fn run_report(mut self) -> Result<DevnetReport, DevnetError> {
         while self.processed_events < self.step_cap {
-            let Some((index, event)) = self.queue.pop() else {
+            let Some((index, input)) = self.queue.pop() else {
                 break;
             };
             if self.nodes[index].unavailable {
                 self.processed_events += 1;
                 continue;
             }
+            let now = self.queue.now();
+            let event = match input {
+                Input::Core(event) => event,
+                Input::FillRetry { target, attempt } => {
+                    self.fill_retry(index, target, attempt, now);
+                    continue;
+                }
+                Input::FillServe {
+                    requester,
+                    target,
+                    count,
+                } => {
+                    self.fill_serve(index, requester, target, count, now);
+                    continue;
+                }
+            };
             if matches!(event, Event::LocalTimeout(_)) {
                 self.view_changes += 1;
             }
-            let now = self.queue.now();
             if let Event::RoundRecovery(request) = &event {
                 self.endorse_anything(index, &request.inner, now);
             }
+            if let Event::Proposal(proposal) = &event {
+                self.flood(index, &proposal.inner, now);
+            }
+            let held = match &event {
+                Event::Proposal(proposal) => Some(proposal.clone()),
+                _ => None,
+            };
+            let fetched = match &event {
+                Event::AncestorsFetched { blocks } => Some(blocks.len()),
+                _ => None,
+            };
             let commands = self.nodes[index].core.handle(event, now);
+            if let Some(len) = fetched {
+                self.stats.fill.pages += 1;
+                self.stats.fill.max_page = self.stats.fill.max_page.max(len);
+            }
+            if let Some(proposal) = held {
+                self.nodes[index].hold_if_pending(proposal);
+            }
+            self.observe_pending(index);
             self.apply_commands(index, commands, now);
             self.processed_events += 1;
 
@@ -261,6 +356,8 @@ impl World {
         let reproposals = self.stats.reproposals.len() as u64;
         let nec_proposals = self.stats.nec_proposals.len() as u64;
         let round_recoveries = self.stats.round_recoveries.len() as u64;
+        let fill = self.stats.fill.clone();
+        let votes = self.stats.votes.clone();
         let transcript = self.into_transcript()?;
         Ok(DevnetReport {
             transcript,
@@ -268,6 +365,8 @@ impl World {
             nec_proposals,
             round_recoveries,
             dropped_voted_blocks,
+            fill,
+            votes,
         })
     }
 
@@ -390,7 +489,7 @@ impl World {
                     self.queue.schedule(
                         now.saturating_add(duration),
                         source,
-                        Event::LocalTimeout(round),
+                        Input::Core(Event::LocalTimeout(round)),
                     );
                 }
                 Command::CancelTimer => {}
@@ -402,11 +501,42 @@ impl World {
                         continue;
                     };
                     let payload = self.nodes[source].build_payload(round);
-                    self.queue
-                        .schedule(now, source, Event::PayloadReady { context, payload });
+                    self.queue.schedule(
+                        now,
+                        source,
+                        Input::Core(Event::PayloadReady { context, payload }),
+                    );
                 }
                 Command::Commit(committed) => self.nodes[source].on_commit(*committed),
                 Command::Persist(_) | Command::Equivocation(_) => {}
+                Command::TipEquivocation(_) => self.stats.fill.tip_equivocations += 1,
+                Command::SafetyHalt(_) => self.stats.fill.halts += 1,
+                Command::Fill(request) => {
+                    self.nodes[source].fill = Some((request.target, 0));
+                    self.fill_send(source, request.target, request.count, 0, now);
+                }
+                Command::PeerFault(_) => {
+                    self.stats.fill.peer_faults += 1;
+                    if let Some((target, attempt)) = self.nodes[source].fill {
+                        self.fill_retry(source, target, attempt, now);
+                    }
+                }
+                Command::FillTooFar { .. } => {
+                    self.stats.fill.too_far += 1;
+                    self.committed_sync(source, now);
+                }
+                Command::Connected(ids) => {
+                    for id in ids {
+                        if let Some(proposal) = self.nodes[source].held.remove(&id) {
+                            self.stats.fill.redelivered += 1;
+                            self.queue.schedule(
+                                now,
+                                source,
+                                Input::Core(Event::Proposal(proposal)),
+                            );
+                        }
+                    }
+                }
             }
         }
     }
@@ -432,6 +562,11 @@ impl World {
                 self.stats.round_recoveries.insert(r.inner.round);
             }
             Command::Send(_, ConsensusMessage::Vote(v)) if correct => {
+                self.stats
+                    .votes
+                    .entry(source)
+                    .or_default()
+                    .insert(v.inner.round);
                 if self.stats.correct_fresh.get(&v.inner.block_id) == Some(&v.inner.round) {
                     self.stats
                         .correct_votes
@@ -463,13 +598,33 @@ impl World {
                     continue;
                 }
             }
+            if self.lost(source, target, &message) {
+                continue;
+            }
             let delay = self.network.delay(source, target, &mut self.rng);
             self.queue.schedule(
                 now.saturating_add(delay),
                 target,
-                message_to_event(message.clone()),
+                Input::Core(message_to_event(message.clone())),
             );
         }
+    }
+
+    /// Whether the fault keeps `message` from `source` to `target`.
+    fn lost(&self, source: usize, target: usize, message: &ConsensusMessage) -> bool {
+        let round = match message {
+            ConsensusMessage::Proposal(p) => {
+                if target != source && self.fault.drops_proposal(p.inner.round.0, target) {
+                    return true;
+                }
+                p.inner.round
+            }
+            ConsensusMessage::Vote(v) => v.inner.round,
+            ConsensusMessage::Timeout(t) => t.inner.info.round,
+            ConsensusMessage::RoundRecovery(r) => r.inner.round,
+            ConsensusMessage::NoEndorsement(n) => n.inner.msg.round,
+        };
+        self.fault.isolates(round.0, source, target)
     }
 
     fn send(&mut self, source: usize, target: NodeId, message: ConsensusMessage, now: u64) {
@@ -479,12 +634,206 @@ impl World {
         if self.nodes[target_index].unavailable {
             return;
         }
+        if self.lost(source, target_index, &message) {
+            return;
+        }
         let delay = self.network.delay(source, target_index, &mut self.rng);
         self.queue.schedule(
             now.saturating_add(delay),
             target_index,
-            message_to_event(message),
+            Input::Core(message_to_event(message)),
         );
+    }
+
+    fn observe_pending(&mut self, index: usize) {
+        let tree = self.nodes[index].core.block_tree();
+        let fill = &mut self.stats.fill;
+        fill.max_pending_certified = fill.max_pending_certified.max(tree.pending_certified());
+        fill.max_pending_uncertified = fill.max_pending_uncertified.max(tree.pending_uncertified());
+        fill.max_pending_bytes = fill.max_pending_bytes.max(tree.pending_bytes());
+    }
+
+    /// The peer a node asks next: the other available validators in turn.
+    fn fill_peer(&mut self, requester: usize) -> Option<usize> {
+        let n = self.nodes.len();
+        let turn = self.nodes[requester].fill_turn;
+        self.nodes[requester].fill_turn = turn.wrapping_add(1);
+        (1..n)
+            .map(|step| (requester + step + turn) % n)
+            .find(|peer| *peer != requester && !self.nodes[*peer].unavailable)
+    }
+
+    fn fill_send(&mut self, requester: usize, target: Hash, count: u16, attempt: u32, now: u64) {
+        let Some(peer) = self.fill_peer(requester) else {
+            return;
+        };
+        self.stats.fill.requests += 1;
+        let delay = self.network.delay(requester, peer, &mut self.rng);
+        self.queue.schedule(
+            now.saturating_add(delay),
+            peer,
+            Input::FillServe {
+                requester,
+                target,
+                count,
+            },
+        );
+        self.queue.schedule(
+            now.saturating_add(FILL_RETRY),
+            requester,
+            Input::FillRetry { target, attempt },
+        );
+    }
+
+    /// No answer, or a malformed one: ask the next peer while the core still
+    /// wants `target`; after `FILL_ATTEMPTS`, synchronize committed history.
+    fn fill_retry(&mut self, index: usize, target: Hash, attempt: u32, now: u64) {
+        if self.nodes[index].fill != Some((target, attempt)) {
+            return;
+        }
+        let Some(FillOutcome::Fetch(request)) = self.nodes[index].core.fill_request() else {
+            self.nodes[index].fill = None;
+            return;
+        };
+        if request.target != target {
+            self.nodes[index].fill = Some((request.target, 0));
+            self.fill_send(index, request.target, request.count, 0, now);
+            return;
+        }
+        if attempt + 1 >= FILL_ATTEMPTS {
+            self.nodes[index].fill = None;
+            self.committed_sync(index, now);
+            return;
+        }
+        self.nodes[index].fill = Some((target, attempt + 1));
+        self.fill_send(index, target, request.count, attempt + 1, now);
+    }
+
+    /// Serve a fill page from `server`'s tree, or junk from a faulty server.
+    fn fill_serve(&mut self, server: usize, requester: usize, target: Hash, count: u16, now: u64) {
+        let page = match &self.fault {
+            DevnetFault::JunkAncestry { byzantine, .. } if byzantine.contains(&server) => {
+                self.junk_page(server, target, count)
+            }
+            _ => self.honest_page(server, target, count),
+        };
+        let delay = self.network.delay(server, requester, &mut self.rng);
+        self.queue.schedule(
+            now.saturating_add(delay),
+            requester,
+            Input::Core(Event::AncestorsFetched { blocks: page }),
+        );
+    }
+
+    /// Up to `count` ancestors of `target`, child first: from the server's
+    /// block tree, continued from its commit log below its root.
+    fn honest_page(&self, server: usize, target: Hash, count: u16) -> Vec<Block> {
+        let count = usize::from(count);
+        let node = &self.nodes[server];
+        let mut page = node.core.ancestor_page(target, count);
+        if page.len() < count {
+            let next = page.last().map_or(target, |b| b.parent_qc.block_id);
+            if let Some(at) = node.finalized.iter().rposition(|r| r.block.id() == next) {
+                page.extend(
+                    node.finalized[..=at]
+                        .iter()
+                        .rev()
+                        .take(count - page.len())
+                        .map(|r| r.block.clone()),
+                );
+            }
+        }
+        page
+    }
+
+    /// A malformed page, by turns: a block nobody asked for, an unlinked
+    /// page, an oversized page, or nothing.
+    fn junk_page(&mut self, server: usize, target: Hash, count: u16) -> Vec<Block> {
+        let honest = self.honest_page(server, target, count);
+        let turn = self.stats.fill.requests % 4;
+        let Some(first) = honest.first().cloned() else {
+            return Vec::new();
+        };
+        let mut junk = first.clone();
+        junk.payload_hash = blake3_id(&(b"junk".to_vec(), self.stats.fill.requests));
+        match turn {
+            0 => vec![junk],
+            1 => vec![first, junk],
+            2 => vec![first; usize::from(azbft_core::MAX_FILL_PAGE) + 1],
+            _ => Vec::new(),
+        }
+    }
+
+    /// Committed synchronization: apply the committed history the most
+    /// advanced available peer holds above this node's.
+    fn committed_sync(&mut self, index: usize, now: u64) {
+        let have = self.nodes[index].finalized.len();
+        let Some(peer) = (0..self.nodes.len())
+            .filter(|p| *p != index && !self.nodes[*p].unavailable)
+            .max_by_key(|p| self.nodes[*p].finalized.len())
+        else {
+            return;
+        };
+        let records = &self.nodes[peer].finalized;
+        if records.len() <= have {
+            return;
+        }
+        let last = records.last().expect("non-empty").certificate.clone();
+        let mut blocks: Vec<Block> = records[have..].iter().map(|r| r.block.clone()).collect();
+        blocks.push(last.child.clone());
+        self.stats.fill.syncs += 1;
+        let delay = self.network.delay(peer, index, &mut self.rng);
+        self.queue.schedule(
+            now.saturating_add(delay),
+            index,
+            Input::Core(Event::SyncApply {
+                blocks,
+                commit_qc: last.commit_qc,
+            }),
+        );
+    }
+
+    /// Pending flood: each faulty member answers a proposal it sees with
+    /// `copies` blocks of its own on the same parent certificate.
+    fn flood(&mut self, index: usize, proposal: &Proposal, now: u64) {
+        let DevnetFault::PendingFlood {
+            byzantine, copies, ..
+        } = &self.fault
+        else {
+            return;
+        };
+        let me = self.nodes[index].core.me();
+        if !byzantine.contains(&index) || proposal.is_reproposal() || proposal.block().author == me
+        {
+            return;
+        }
+        let signer = DeterministicSigner::from_seed(self.seeds[index]);
+        let chain = crate::devnet_chain(self.config.seed);
+        for copy in 0..*copies {
+            let mut block = proposal.tip.block.clone();
+            block.author = signer.node_id();
+            block.payload_hash = blake3_id(&(b"flood".to_vec(), copy as u64, block.round.0));
+            let author_sig = signer.sign(
+                azbft_crypto::domain::Domain::Tip,
+                &tip_signing_bytes(&chain, block.epoch, &block.id()),
+            );
+            let mut tip = proposal.tip.clone();
+            tip.block = block;
+            tip.author_sig = author_sig;
+            let prop = Proposal {
+                tip,
+                ..proposal.clone()
+            };
+            let sig = signer.sign(
+                azbft_crypto::domain::Domain::Proposal,
+                &proposal_signing_bytes(&chain, &prop),
+            );
+            self.broadcast(
+                index,
+                ConsensusMessage::Proposal(Signed { inner: prop, sig }),
+                now,
+            );
+        }
     }
 }
 
@@ -506,9 +855,12 @@ fn unavailable_indices(
             vec![index_by_id[&leader]]
         }
         DevnetFault::UnavailableValidators(indices) => indices.clone(),
-        DevnetFault::WithholdCertificates(_) | DevnetFault::PartitionedProposals { .. } => {
-            Vec::new()
-        }
+        DevnetFault::WithholdCertificates(_)
+        | DevnetFault::PartitionedProposals { .. }
+        | DevnetFault::DropProposalTo { .. }
+        | DevnetFault::Isolated { .. }
+        | DevnetFault::PendingFlood { .. }
+        | DevnetFault::JunkAncestry { .. } => Vec::new(),
     };
 
     let mut result = BTreeSet::new();
