@@ -377,6 +377,62 @@ fn p4_a_fresh_block_past_a_tip_needs_an_nec_on_the_tips_parent_qc() {
     assert_eq!(vote_round(&out, &b), None, "the TC is required");
 }
 
+/// The fresh block must extend the tip's parent QC itself: the same parent
+/// block certified in another round (as a re-proposal is) does not qualify,
+/// even with an NEC naming that round.
+#[test]
+fn p4_a_fresh_block_past_a_tip_must_extend_the_tips_parent_qc_round() {
+    let f = fixture();
+    // A round-4 TC whose highest report is the tip B2, on QC(B1, round 1).
+    let tc4 = tc_of(
+        &f.kps,
+        &f.vset,
+        4,
+        &[
+            HighExtend::Tip(Box::new(f.tip2.clone())),
+            HighExtend::Tip(Box::new(f.tip2.clone())),
+            HighExtend::Qc(f.qc1.clone()),
+        ],
+    );
+    assert_eq!(tc4.high_tip().map(Tip::id), Some(f.b2.id()));
+    let fresh5 = |parent_qc: QuorumCert, nec_round: u64| {
+        let b = block(&f.vset, 5, 2, parent_qc, b"fresh5");
+        let tip = tip_of(&f.kps, b.clone(), Some(FreshCert::Nec(f.nec(5, nec_round))));
+        let prop = Proposal {
+            epoch: 0,
+            round: Round(5),
+            tip,
+            last_round_tc: Some(Box::new(tc4.clone())),
+        };
+        let sig = f
+            .leader(5)
+            .sign(Domain::Proposal, &proposal_signing_bytes(&CHAIN, &prop));
+        (b, Signed { inner: prop, sig })
+    };
+    let replica = || {
+        let me = (0..4)
+            .find(|i| f.kps[*i].node_id() != f.vset.leader(Round(5)))
+            .unwrap();
+        f.replica_as(me)
+    };
+    // Control: on the tip's parent QC, with its NEC.
+    let (b, p) = fresh5(f.qc1.clone(), 1);
+    let out = replica().handle(Event::Proposal(p), NOW);
+    assert_eq!(
+        vote_round(&out, &b),
+        Some(Round(5)),
+        "on the tip's parent QC"
+    );
+    // B1 certified again in round 3, with an NEC for that round.
+    let (b, p) = fresh5(qc_over(f.b1.id(), Round(3), &f.kps), 3);
+    let out = replica().handle(Event::Proposal(p), NOW);
+    assert_eq!(
+        vote_round(&out, &b),
+        None,
+        "the tip's parent block under another QC round"
+    );
+}
+
 #[test]
 fn p4_a_fresh_block_after_a_qc_tc_needs_its_no_tip_certificate() {
     let f = fixture();
