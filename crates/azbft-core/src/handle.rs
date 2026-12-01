@@ -620,7 +620,7 @@ impl ConsensusCore {
                     if reproposal {
                         b.id() == high_tip.id()
                     } else {
-                        matches!(tip.fresh, Some(FreshCert::Nec(_)))
+                        matches!(tip.fresh.as_deref(), Some(FreshCert::Nec(_)))
                             && b.parent_qc.round == high_tip.block.parent_qc.round
                             && b.parent_qc.block_id == high_tip.block.parent_qc.block_id
                     }
@@ -1104,7 +1104,7 @@ impl ConsensusCore {
                 if !self.process_qc(&tip.block.parent_qc, out) {
                     return false;
                 }
-                if let Some(FreshCert::NoTip(cert)) = &tip.fresh {
+                if let Some(FreshCert::NoTip(cert)) = tip.fresh.as_deref() {
                     if cert.round >= self.round {
                         let tc = cert.to_timeout_cert();
                         self.process_tc(&tc, out);
@@ -1381,7 +1381,7 @@ impl ConsensusCore {
         // QC) are checked through the cache first; the stateless check then
         // only looks them up.
         let mut qcs = vec![tip.block.parent_qc.clone()];
-        if let Some(FreshCert::NoTip(cert)) = &tip.fresh {
+        if let Some(FreshCert::NoTip(cert)) = tip.fresh.as_deref() {
             qcs.push(cert.high_qc.clone());
         }
         let checked: Vec<(QuorumCert, bool)> = qcs

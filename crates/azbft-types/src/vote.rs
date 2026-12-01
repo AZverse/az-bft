@@ -81,8 +81,10 @@ pub struct Proposal {
     pub round: Round,
     pub tip: Tip,
     /// The timeout certificate for `round - 1`, required unless the block is
-    /// fresh and `round` follows its parent QC's round.
-    pub last_round_tc: Option<TimeoutCert>,
+    /// fresh and `round` follows its parent QC's round. Boxed to keep proposals
+    /// (and every message and event carrying one) small; the encoding is that
+    /// of the certificate itself.
+    pub last_round_tc: Option<Box<TimeoutCert>>,
 }
 
 impl Proposal {
@@ -99,9 +101,9 @@ impl Proposal {
             tip: Tip {
                 block,
                 author_sig,
-                fresh,
+                fresh: fresh.map(Box::new),
             },
-            last_round_tc,
+            last_round_tc: last_round_tc.map(Box::new),
         }
     }
 

@@ -423,7 +423,7 @@ impl World {
                     if correct {
                         self.stats.correct_fresh.insert(block.id(), block.round);
                     }
-                    if matches!(p.inner.tip.fresh, Some(FreshCert::Nec(_))) {
+                    if matches!(p.inner.tip.fresh.as_deref(), Some(FreshCert::Nec(_))) {
                         self.stats.nec_proposals.insert((p.inner.round, block.id()));
                     }
                 }

@@ -514,7 +514,7 @@ fn tip_of(author: &TestValidator, block: azbft_types::Block, fresh: Option<Fresh
     Tip {
         block,
         author_sig,
-        fresh,
+        fresh: fresh.map(Box::new),
     }
 }
 
@@ -581,7 +581,7 @@ fn a_consecutive_tip_verifies_and_needs_no_fresh_certificate() {
     );
     // A consecutive tip carrying a fresh certificate is malformed.
     let mut extra = tip.clone();
-    extra.fresh = Some(FreshCert::Nec(nec(&validators, &vset, 4, 3)));
+    extra.fresh = Some(Box::new(FreshCert::Nec(nec(&validators, &vset, 4, 3))));
     assert_eq!(
         verify_tip(&CHAIN, &extra, &vset),
         Err(AggError::Malformed("tip round justification"))

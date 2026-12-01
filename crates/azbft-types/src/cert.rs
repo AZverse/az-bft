@@ -300,7 +300,9 @@ pub struct Tip {
     /// The author's identity-key signature over
     /// [`tip_signing_bytes`](crate::tip_signing_bytes) of the block.
     pub author_sig: Vec<u8>,
-    pub fresh: Option<FreshCert>,
+    /// Boxed to keep a tip (and every message carrying one) small; the
+    /// encoding is that of the certificate itself.
+    pub fresh: Option<Box<FreshCert>>,
 }
 
 impl Tip {

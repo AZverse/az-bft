@@ -409,7 +409,10 @@ fn a_tip_voted_by_at_most_f_is_replaced_through_an_nec() {
         .find(|p| p.round == Round(3))
         .expect("a round-3 proposal");
     assert!(!fresh.is_reproposal());
-    assert!(matches!(fresh.tip.fresh, Some(FreshCert::Nec(_))));
+    assert!(matches!(
+        fresh.tip.fresh.as_deref(),
+        Some(FreshCert::Nec(_))
+    ));
     assert_eq!(
         block_of(&fresh).parent_qc,
         b2.parent_qc,

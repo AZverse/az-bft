@@ -237,7 +237,7 @@ impl ConsensusCore {
                 epoch: self.epoch,
                 round: r,
                 tip,
-                last_round_tc: Some(tc),
+                last_round_tc: Some(Box::new(tc)),
             };
             self.broadcast_proposal(prop, out);
             return;

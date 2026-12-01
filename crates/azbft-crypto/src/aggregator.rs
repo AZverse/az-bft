@@ -460,7 +460,7 @@ pub fn verify_tip_with(
         return Err(AggError::BadSig);
     }
     let consecutive = parent.round.0.checked_add(1) == Some(block.round.0);
-    match (&tip.fresh, consecutive) {
+    match (tip.fresh.as_deref(), consecutive) {
         (None, true) => Ok(()),
         (Some(_), true) | (None, false) => Err(AggError::Malformed("tip round justification")),
         (Some(FreshCert::Nec(nec)), false) => {

@@ -367,9 +367,9 @@ fn sign_proposal(author: &Kp, prop: &Proposal) -> Signed<Proposal> {
     if prop.tip.fresh.is_none() && block.round.0 != block.parent_qc.round.0 + 1 {
         prop.tip.fresh = prop
             .last_round_tc
-            .as_ref()
+            .as_deref()
             .and_then(TimeoutCert::to_no_tip)
-            .map(FreshCert::NoTip);
+            .map(|cert| Box::new(FreshCert::NoTip(cert)));
     }
     let sig = author.sign(Domain::Proposal, &proposal_signing_bytes(&CHAIN, &prop));
     Signed { inner: prop, sig }
@@ -4582,7 +4582,7 @@ fn honest_timeouts_keep_a_committed_block_on_every_timeout_certified_chain() {
         author: byzantine,
         reconfig: None,
     };
-    let tc = proposal.inner.last_round_tc.clone().unwrap();
+    let tc = *proposal.inner.last_round_tc.clone().unwrap();
     assert_eq!(tc.high_tip().map(Tip::id), Some(b3.id()));
     let proposal = sign_proposal(
         kp_of(&kps, byzantine),
@@ -4597,7 +4597,7 @@ fn honest_timeouts_keep_a_committed_block_on_every_timeout_certified_chain() {
         epoch: 0,
         round: Round(4),
         tip: tc.high_tip().unwrap().clone(),
-        last_round_tc: Some(tc),
+        last_round_tc: Some(Box::new(tc)),
     };
     let reproposal = sign_proposal(kp_of(&kps, byzantine), &reproposal);
     for core in cores.iter_mut() {

@@ -40,7 +40,7 @@ fn tip_of(kps: &[Kp], block: Block, fresh: Option<FreshCert>) -> Tip {
     Tip {
         block,
         author_sig,
-        fresh,
+        fresh: fresh.map(Box::new),
     }
 }
 
@@ -129,7 +129,7 @@ impl Fixture {
             epoch: 0,
             round: Round(round),
             tip: tip.clone(),
-            last_round_tc: Some(tc.clone()),
+            last_round_tc: Some(Box::new(tc.clone())),
         };
         let sig = signer.sign(Domain::Proposal, &proposal_signing_bytes(&CHAIN, &prop));
         Signed { inner: prop, sig }
@@ -149,7 +149,7 @@ impl Fixture {
             epoch: 0,
             round: Round(3),
             tip,
-            last_round_tc: tc,
+            last_round_tc: tc.map(Box::new),
         };
         let sig = self
             .leader(3)
@@ -774,7 +774,7 @@ fn the_leader_reproposes_a_tip_it_holds_and_records_the_round() {
         .expect("a re-proposal");
     assert!(proposal.is_reproposal());
     assert_eq!(proposal.tip, f.tip2);
-    assert_eq!(proposal.last_round_tc.as_ref(), Some(&f.tc2));
+    assert_eq!(proposal.last_round_tc.as_deref(), Some(&f.tc2));
     assert_eq!(leader.safety.last_proposed_round, Round(3));
     assert!(!out
         .iter()
@@ -847,8 +847,10 @@ fn a_leader_without_the_tips_payload_asks_for_no_endorsements_then_proposes_with
             _ => None,
         })
         .expect("a fresh proposal");
-    assert!(matches!(&proposal.tip.fresh, Some(FreshCert::Nec(n)) if n.msg.round == Round(3)));
-    assert_eq!(proposal.last_round_tc.as_ref(), Some(&f.tc2));
+    assert!(
+        matches!(proposal.tip.fresh.as_deref(), Some(FreshCert::Nec(n)) if n.msg.round == Round(3))
+    );
+    assert_eq!(proposal.last_round_tc.as_deref(), Some(&f.tc2));
     // It verifies at a replica that never voted B2.
     let out = f.replica().handle(
         Event::Proposal(Signed {
