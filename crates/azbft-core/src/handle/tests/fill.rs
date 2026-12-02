@@ -709,6 +709,133 @@ fn a_synchronized_segment_with_a_wrong_author_halts_the_core() {
         100,
     );
     assert_eq!(halted_reason(&out), Some(ConnectFault::Author));
+    assert_eq!(out.len(), 1, "a halt is emitted alone: {out:?}");
+}
+
+/// A halt replaces the whole batch: a fault already reported for the same
+/// page does not leave with it.
+#[test]
+fn a_halt_replaces_everything_else_the_event_produced() {
+    let (kps, vset) = validators();
+    let chain = certified_chain(&kps, &vset, 4);
+    let mut bad = chain[2].clone();
+    bad.height = 7;
+    let child = Block {
+        parent_qc: qc_of(&kps, &bad),
+        ..chain[3].clone()
+    };
+    let mut core = replica(&kps, &vset, &[child.author]);
+    deliver(&mut core, &kps, &chain[..1]);
+    deliver(&mut core, &kps, std::slice::from_ref(&child));
+    // Linked down to b2 (whose parent b1 is connected), then an unlinked
+    // block: reported as a fault, and the linked prefix connects up to the
+    // invalid block.
+    let out = fetched(&mut core, vec![bad, chain[1].clone(), chain[3].clone()]);
+    assert!(halted_reason(&out).is_some(), "{out:?}");
+    assert_eq!(out.len(), 1, "a halt is emitted alone: {out:?}");
+}
+
+/// A certified block whose round does not exceed its parent certificate's
+/// round fails the connect checks and stops the core.
+#[test]
+fn a_certified_block_not_above_its_parent_round_halts_the_core() {
+    let (kps, vset) = validators();
+    let chain = certified_chain(&kps, &vset, 4);
+    let mut bad = chain[2].clone();
+    bad.round = Round(2);
+    bad.author = vset.leader(Round(2));
+    let child = Block {
+        parent_qc: qc_over(bad.id(), Round(3), &kps),
+        ..chain[3].clone()
+    };
+    let mut core = replica(&kps, &vset, &[child.author]);
+    deliver(&mut core, &kps, &chain[..2]);
+    deliver(&mut core, &kps, std::slice::from_ref(&child));
+    let out = fetched(&mut core, vec![bad]);
+    assert_eq!(halted_reason(&out), Some(ConnectFault::Round));
+}
+
+/// Pending admission checks what does not need the parent: a round that is
+/// neither consecutive to its parent certificate nor justified by a timeout
+/// certificate is refused, and a fresh block must be signed by its author,
+/// also when the schedule names a leader without the parent (fresh slots, so
+/// the one-per-(round, author) rule is not what refuses them).
+#[test]
+fn pending_admission_refuses_an_unjustified_round_and_a_foreign_signer() {
+    let (kps, vset) = validators();
+    let chain = certified_chain(&kps, &vset, 2);
+    let unknown = Hash([0x5e; 32]);
+    let fresh = |mode: LeaderSchedule| {
+        let mut core = replica(&kps, &vset, &[]);
+        core.set_leader_mode(mode);
+        deliver(&mut core, &kps, &chain[..2]);
+        core
+    };
+    let block_at = |round: u64, author: NodeId, tag: &[u8]| Block {
+        header_version: BLOCK_HEADER_VERSION_V2,
+        height: 4,
+        timestamp_ms: 40,
+        epoch: 0,
+        round: Round(round),
+        parent_qc: qc_over(unknown, Round(2), &kps),
+        payload_hash: blake3_id(&tag.to_vec()),
+        author,
+        reconfig: None,
+    };
+    let signed = |block: &Block, outer: &Kp| {
+        let mut prop = prop_of(block.clone(), None);
+        prop.tip.author_sig =
+            kp_of(&kps, block.author).sign(Domain::Tip, &tip_signing_bytes(&CHAIN, 0, &block.id()));
+        sign_proposal(outer, &prop)
+    };
+    // Round 4 on a round-2 parent certificate with no timeout certificate.
+    let mut core = fresh(LeaderSchedule::RoundRobinSkipAbsent);
+    let author = vset.leader(Round(4));
+    let unjustified = block_at(4, author, b"unjustified");
+    core.handle(
+        Event::Proposal(signed(&unjustified, kp_of(&kps, author))),
+        100,
+    );
+    assert_eq!(
+        core.block_state(&unjustified.id()),
+        None,
+        "unjustified round"
+    );
+    // The control: the same parent at the consecutive round is held.
+    let mut core = fresh(LeaderSchedule::RoundRobinSkipAbsent);
+    let author3 = vset.leader(Round(3));
+    let justified = block_at(3, author3, b"justified");
+    core.handle(
+        Event::Proposal(signed(&justified, kp_of(&kps, author3))),
+        100,
+    );
+    assert_eq!(core.block_state(&justified.id()), Some(BlockState::Pending));
+    // Skip-absent: the outer signature of a fresh block must be its author's.
+    let mut core = fresh(LeaderSchedule::RoundRobinSkipAbsent);
+    let other = kps.iter().find(|k| k.node_id() != author3).unwrap();
+    let foreign = block_at(3, author3, b"foreign");
+    core.handle(Event::Proposal(signed(&foreign, other)), 100);
+    assert_eq!(
+        core.block_state(&foreign.id()),
+        None,
+        "outer signature by another member"
+    );
+    // Round robin names the leader: a block by another author, signed outside
+    // by the leader, is refused.
+    let mut core = fresh(LeaderSchedule::RoundRobin);
+    let leader = kp_of(&kps, vset.leader(Round(3)));
+    let not_leader = kps
+        .iter()
+        .map(|k| k.node_id())
+        .find(|id| *id != leader.node_id())
+        .unwrap();
+    let usurped = block_at(3, not_leader, b"usurped");
+    core.handle(Event::Proposal(signed(&usurped, leader)), 100);
+    assert_eq!(
+        core.block_state(&usurped.id()),
+        None,
+        "author is not the leader"
+    );
 }
 
 /// An uncertified pending proposal is dropped once its round has passed
