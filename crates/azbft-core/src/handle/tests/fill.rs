@@ -975,6 +975,82 @@ fn a_stale_timeout_tip_on_a_committed_over_parent_asks_for_nothing() {
     assert_eq!(core.fill_request(), None);
 }
 
+/// A replica under the default, execution-derived authority, whatever the
+/// build's features.
+fn execution_replica(kps: &[Kp], vset: &ValidatorSet, avoid: &[NodeId]) -> ConsensusCore {
+    replica(kps, vset, avoid)
+        .with_reconfig_authority(crate::reconfig::ReconfigAuthority::ExecutionDerived)
+}
+
+/// Execution-derived (C7): the handover is genesis, a chain constant every
+/// node knows. A certified execution-shaped reconfiguration connects with no
+/// override, whatever the host passed to `set_execution_reconfig_from`, and
+/// before the host staged anything (staging is a vote rule, not a connect
+/// rule). A certified reconfiguration carrying an operator signature,
+/// evidence or a jail record is invalid on the chain's own terms and stops
+/// the core.
+#[test]
+fn execution_derived_classifies_certified_reconfigurations_by_the_chain() {
+    let (kps, vset) = validators();
+    let chain = certified_chain(&kps, &vset, 4);
+    let offender = &kps[3];
+    let next = vset.without(&offender.node_id());
+    let plain = Reconfig {
+        next_set: next.clone(),
+        evidence: vec![],
+        operator_sig: None,
+        jail: None,
+    };
+    let signed = Reconfig {
+        operator_sig: Some(Kp::from_seed(999_999).sign(
+            Domain::Reconfig,
+            &azbft_types::reconfig_signing_bytes(&CHAIN, &next, 0),
+        )),
+        ..plain.clone()
+    };
+    let removal = Reconfig {
+        evidence: vec![super::make_equivocation_proof(offender)],
+        ..plain.clone()
+    };
+    let jailed = Reconfig {
+        jail: Some(JailRecord {
+            offender: offender.node_id(),
+            until_epoch: 2,
+        }),
+        ..plain.clone()
+    };
+    let run = |rc: &Reconfig, handover: Option<u64>| {
+        let mut b3 = chain[2].clone();
+        b3.reconfig = Some(rc.clone());
+        let b4 = Block {
+            parent_qc: qc_of(&kps, &b3),
+            ..chain[3].clone()
+        };
+        let mut core = execution_replica(&kps, &vset, &[b4.author, offender.node_id()]);
+        if let Some(from) = handover {
+            core.set_execution_reconfig_from(from);
+        }
+        deliver(&mut core, &kps, &chain[..2]);
+        deliver(&mut core, &kps, std::slice::from_ref(&b4));
+        let out = fetched(&mut core, vec![b3.clone()]);
+        (
+            halted_reason(&out),
+            core.contains_block(&b3.id()),
+            core.local_check_overrides(),
+        )
+    };
+    for handover in [None, Some(10)] {
+        assert_eq!(run(&plain, handover), (None, true, 0), "handover {handover:?}");
+    }
+    for (name, rc) in [("operator", &signed), ("evidence", &removal), ("jail", &jailed)] {
+        assert_eq!(
+            run(rc, None).0,
+            Some(ConnectFault::Reconfig),
+            "{name} under the execution-derived authority"
+        );
+    }
+}
+
 /// A certified block carrying an execution-owned reconfiguration reaches a
 /// core whose host has not set the execution handover yet (a lagging or
 /// restarted node: exactly the one that fills). The handover is host
@@ -982,6 +1058,7 @@ fn a_stale_timeout_tip_on_a_committed_over_parent_asks_for_nothing() {
 /// counted. With the handover set it connects with no override; with a known
 /// handover above the block, an unsigned, evidence-free set is invalid on the
 /// chain's own terms and stops the core.
+#[cfg(feature = "operator-reconfig")]
 #[test]
 fn a_certified_execution_reconfiguration_connects_before_the_host_knows_the_handover() {
     let (kps, vset) = validators();
@@ -1031,6 +1108,7 @@ fn a_certified_execution_reconfiguration_connects_before_the_host_knows_the_hand
 /// but whether a transition is locked is local state, so a certified one
 /// connects as a counted local override. Below the handover it is an ordinary
 /// operator transition.
+#[cfg(feature = "operator-reconfig")]
 #[test]
 fn a_certified_operator_reconfiguration_past_the_handover_is_a_local_override() {
     let (kps, vset) = validators();
@@ -1075,6 +1153,7 @@ fn a_certified_operator_reconfiguration_past_the_handover_is_a_local_override() 
 /// jailed (a checkpoint joiner carries no jailed set): a local check, so the
 /// certified block connects; the same block with a forged operator signature
 /// still stops the core.
+#[cfg(feature = "operator-reconfig")]
 #[test]
 fn a_certified_return_of_a_member_unknown_as_jailed_connects() {
     let (kps, vset) = validators();
