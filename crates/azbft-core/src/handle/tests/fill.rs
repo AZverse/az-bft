@@ -807,3 +807,41 @@ fn an_inflated_live_height_neither_hands_over_nor_names_a_height() {
         }]
     );
 }
+
+/// A timeout certificate's tip whose parent was committed over (an abandoned
+/// branch) names nothing to fetch: its parent cannot descend from the root.
+#[test]
+fn a_stale_timeout_tip_on_a_committed_over_parent_asks_for_nothing() {
+    let (kps, vset) = validators();
+    let chain = certified_chain(&kps, &vset, 6);
+    let mut core = replica(&kps, &vset, &[]);
+    deliver(&mut core, &kps, &chain[..6]);
+    assert!(core.root_height() >= 3);
+    // A tip of round 7 on b2, which is below the root now.
+    let fork = Block {
+        height: 3,
+        timestamp_ms: 25,
+        round: Round(7),
+        parent_qc: qc_of(&kps, &chain[1]),
+        payload_hash: blake3_id(&b"fork".to_vec()),
+        author: vset.leader(Round(7)),
+        ..chain[2].clone()
+    };
+    let author_sig =
+        kp_of(&kps, fork.author).sign(Domain::Tip, &tip_signing_bytes(&CHAIN, 0, &fork.id()));
+    let mut stale = fork.clone();
+    stale.parent_qc.block_id = Hash([0x77; 32]);
+    let tip = Tip {
+        block: stale,
+        author_sig,
+        fresh: None,
+    };
+    core.high_tc = Some(TimeoutCert {
+        epoch: 0,
+        round: Round(7),
+        groups: Vec::new(),
+        agg_sig: [0; BLS_SIGNATURE_BYTES],
+        high_extend: HighExtend::Tip(Box::new(tip)),
+    });
+    assert_eq!(core.fill_request(), None);
+}

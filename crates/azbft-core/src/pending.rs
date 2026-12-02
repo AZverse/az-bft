@@ -175,29 +175,40 @@ impl ConsensusCore {
         let root_round = self.tree.root_round();
         let root_id = self.tree.root_id();
         // (rank, start, known child of start and its height)
-        type Reference = (Round, Hash, Option<(Hash, u64)>);
+        // (rank, round of the certificate naming `start`, start, known child
+        // of start and its height)
+        type Reference = (Round, Round, Hash, Option<(Hash, u64)>);
         let mut refs: Vec<Reference> = Vec::new();
         if self.high_qc.round.0 != 0 {
-            refs.push((self.high_qc.round, self.high_qc.block_id, None));
+            refs.push((
+                self.high_qc.round,
+                self.high_qc.round,
+                self.high_qc.block_id,
+                None,
+            ));
         }
         if let Some(tip) = self.high_tc.as_ref().and_then(TimeoutCert::high_tip) {
             let parent = &tip.block.parent_qc;
             if tip.block.epoch == self.epoch && parent.round.0 != 0 {
                 refs.push((
                     tip.block.round,
+                    parent.round,
                     parent.block_id,
                     Some((tip.id(), tip.block.height)),
                 ));
             }
         }
         for block in self.tree.uncertified_by_round().into_iter().take(1) {
-            refs.push((block.round, block.id(), None));
+            refs.push((block.round, block.round, block.id(), None));
         }
-        refs.retain(|(_, start, _)| *start != root_id);
+        refs.retain(|(_, _, start, _)| *start != root_id);
         refs.sort_by(|a, b| b.0.cmp(&a.0));
         let mut missing: Option<(Hash, Option<(Hash, u64)>)> = None;
-        for (rank, start, child) in refs {
-            if rank <= root_round && self.tree.root().is_some() {
+        for (_, start_round, start, child) in refs {
+            // A block certified no later than the root's round, other than the
+            // root, cannot descend from it: an abandoned branch (a stale
+            // timeout certificate's tip on a committed-over parent, say).
+            if start_round <= root_round && self.tree.root().is_some() {
                 continue;
             }
             if let Walk::Missing { target, child } = self.tree.walk(start, child) {
