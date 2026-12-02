@@ -5656,21 +5656,28 @@ fn execution_derived_stages_no_retired_request() {
     }
 }
 
-/// Execution-derived: an operator transition presented as locked is not
-/// retried.
+/// Execution-derived: a retired shape is not voted even when it is this
+/// core's own pending value, staged or locked, so the shape check stands on
+/// its own and not only behind the staged-set check. Each shape carries one
+/// retired element (operator signature, evidence, jail record).
 #[test]
-fn execution_derived_retries_no_locked_operator_transition() {
+fn execution_derived_retries_no_locked_retired_shape() {
     let (kps, vset) = validators();
     let (me_idx, offender) = follower_and_offender(&kps, &vset);
-    let [(_, signed), ..] = retired_reconfigs(&vset, &kps[offender]);
-    let mut locked = default_core_as(&vset, me_idx);
-    locked.pending_reconfig = Some(signed.clone());
-    locked.epoch_ending_round = Some(Round(0));
-    let out = locked.handle(
-        Event::Proposal(make_reconfig_proposal(&kps, &vset, signed, b"retry")),
-        0,
-    );
-    assert!(!voted(&out), "{out:?}");
+    for (name, rc) in retired_reconfigs(&vset, &kps[offender]) {
+        for locked in [false, true] {
+            let mut core = default_core_as(&vset, me_idx);
+            core.pending_reconfig = Some(rc.clone());
+            if locked {
+                core.epoch_ending_round = Some(Round(0));
+            }
+            let out = core.handle(
+                Event::Proposal(make_reconfig_proposal(&kps, &vset, rc.clone(), b"retry")),
+                0,
+            );
+            assert!(!voted(&out), "{name}, locked {locked}: {out:?}");
+        }
+    }
 }
 
 /// Execution-derived: however an operator reconfiguration got staged, the
