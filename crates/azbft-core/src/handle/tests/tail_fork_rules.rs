@@ -1300,3 +1300,56 @@ fn a_voted_tip_past_the_epoch_boundary_is_no_endorsed() {
     );
     assert_eq!(no_endorsements(&out).len(), 1);
 }
+
+/// Pending admission of a re-proposal whose parent this node lacks. Under a
+/// skip-absent schedule the round's leader cannot be computed without the
+/// parent: the outer signature is not checked then (the tip and the timeout
+/// certificate verify, so only a real tip can be replayed; the signature is
+/// checked when the proposal is delivered again after its parent connects).
+/// Without the timeout certificate justifying its round it is refused; when
+/// the leader is computable, a junk outer signature is refused.
+#[test]
+fn pending_reproposal_admission_needs_its_tc_and_a_computable_leaders_signature() {
+    let f = fixture();
+    let stranger = kp_of(&f.kps, f.vset.leader(Round(3)));
+    let other = f
+        .kps
+        .iter()
+        .find(|k| k.node_id() != stranger.node_id())
+        .unwrap();
+    let fresh_core = |mode: LeaderSchedule| {
+        let me = (0..4).find(|i| f.kps[*i].node_id() != f.b2.author).unwrap();
+        let mut core = core_as(&f.vset, me);
+        core.set_leader_mode(mode);
+        core
+    };
+    let state = |core: &ConsensusCore| core.block_state(&f.b2.id());
+    // No timeout certificate: the round is not justified.
+    let mut core = fresh_core(LeaderSchedule::RoundRobinSkipAbsent);
+    let mut no_tc = f.reproposal(3, &f.tip2, &f.tc2, stranger);
+    no_tc.inner.last_round_tc = None;
+    no_tc.sig = stranger.sign(
+        Domain::Proposal,
+        &proposal_signing_bytes(&CHAIN, &no_tc.inner),
+    );
+    core.handle(Event::Proposal(no_tc), NOW);
+    assert_eq!(state(&core), None, "a re-proposal without its TC");
+    // Leader not computable: a junk outer signature is not what decides.
+    let mut core = fresh_core(LeaderSchedule::RoundRobinSkipAbsent);
+    let mut junk = f.reproposal(3, &f.tip2, &f.tc2, other);
+    junk.sig = vec![0u8; junk.sig.len()];
+    core.handle(Event::Proposal(junk.clone()), NOW);
+    assert_eq!(
+        state(&core),
+        Some(crate::blocktree::BlockState::Pending),
+        "admitted on its tip and TC"
+    );
+    // Leader computable: the outer signature must be the leader's.
+    let mut core = fresh_core(LeaderSchedule::RoundRobin);
+    core.handle(Event::Proposal(junk), NOW);
+    assert_eq!(state(&core), None, "junk signature, computable leader");
+    let mut core = fresh_core(LeaderSchedule::RoundRobin);
+    let signed = f.reproposal(3, &f.tip2, &f.tc2, f.leader(3));
+    core.handle(Event::Proposal(signed), NOW);
+    assert_eq!(state(&core), Some(crate::blocktree::BlockState::Pending));
+}

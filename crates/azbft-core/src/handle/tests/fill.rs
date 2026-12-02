@@ -979,7 +979,9 @@ fn a_stale_timeout_tip_on_a_committed_over_parent_asks_for_nothing() {
 /// core whose host has not set the execution handover yet (a lagging or
 /// restarted node: exactly the one that fills). The handover is host
 /// configuration, not chain state: the block connects, and the override is
-/// counted. With the handover set it connects with no override.
+/// counted. With the handover set it connects with no override; with a known
+/// handover above the block, an unsigned, evidence-free set is invalid on the
+/// chain's own terms and stops the core.
 #[test]
 fn a_certified_execution_reconfiguration_connects_before_the_host_knows_the_handover() {
     let (kps, vset) = validators();
@@ -1009,13 +1011,64 @@ fn a_certified_execution_reconfiguration_connects_before_the_host_knows_the_hand
         deliver(&mut core, &kps, &chain[..2]);
         deliver(&mut core, &kps, std::slice::from_ref(&b4));
         let out = fetched(&mut core, vec![b3.clone()]);
-        assert_eq!(halted_reason(&out), None, "{handover:?}: {out:?}");
-        assert!(core.contains_block(&b3.id()), "{handover:?}");
-        core.local_check_overrides()
+        (
+            halted_reason(&out),
+            core.contains_block(&b3.id()),
+            core.local_check_overrides(),
+        )
     };
-    assert_eq!(run(Some(1)), 0, "handover known");
-    assert_eq!(run(None), 1, "handover unknown");
-    assert_eq!(run(Some(10)), 1, "handover set later than the block");
+    assert_eq!(run(Some(1)), (None, true, 0), "handover known");
+    assert_eq!(run(None), (None, true, 1), "handover unknown");
+    assert_eq!(
+        run(Some(10)).0,
+        Some(ConnectFault::Reconfig),
+        "below a known handover"
+    );
+}
+
+/// An operator-signed reconfiguration past a known execution handover, not the
+/// locked retry of a transition certified before it: the vote rule refuses it,
+/// but whether a transition is locked is local state, so a certified one
+/// connects as a counted local override. Below the handover it is an ordinary
+/// operator transition.
+#[test]
+fn a_certified_operator_reconfiguration_past_the_handover_is_a_local_override() {
+    let (kps, vset) = validators();
+    let chain = certified_chain(&kps, &vset, 4);
+    let next = vset_from(
+        kps.iter()
+            .take(3)
+            .map(|k| (k.node_id(), k.pubkey_bytes(), 1u64))
+            .collect(),
+    );
+    let mut b3 = chain[2].clone();
+    b3.reconfig = Some(Reconfig {
+        next_set: next.clone(),
+        evidence: vec![],
+        operator_sig: Some(Kp::from_seed(999_999).sign(
+            Domain::Reconfig,
+            &azbft_types::reconfig_signing_bytes(&CHAIN, &next, 0),
+        )),
+        jail: None,
+    });
+    let b4 = Block {
+        parent_qc: qc_of(&kps, &b3),
+        ..chain[3].clone()
+    };
+    let run = |handover: u64| {
+        let mut core = replica(&kps, &vset, &[b4.author]);
+        core.set_execution_reconfig_from(handover);
+        deliver(&mut core, &kps, &chain[..2]);
+        deliver(&mut core, &kps, std::slice::from_ref(&b4));
+        let out = fetched(&mut core, vec![b3.clone()]);
+        (
+            halted_reason(&out),
+            core.contains_block(&b3.id()),
+            core.local_check_overrides(),
+        )
+    };
+    assert_eq!(run(1), (None, true, 1), "past the handover");
+    assert_eq!(run(10), (None, true, 0), "below the handover");
 }
 
 /// An operator reconfiguration returning a member this core does not know as

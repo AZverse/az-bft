@@ -72,9 +72,11 @@ Not every check is decided by the chain alone. Epoch, round, header, parent
 certificate, members' proofs of possession, and operator or evidence
 authorization (against the genesis operator set and this epoch's set) are.
 The author schedule depends on the leader mode the host configured, and part
-of reconfiguration authorization on local state or configuration: the
-execution handover height (`set_execution_reconfig_from`), the jailed set, and
-the consumed evidence. A lagging or restarted node, exactly the one that
+of reconfiguration authorization on local state or configuration: whether the
+execution handover height (`set_execution_reconfig_from`) is known yet, whether
+an operator transition past it is the locked retry, the jailed set, and the
+consumed evidence. An unsigned, evidence-free set below a known handover is
+invalid on the chain's own terms. A lagging or restarted node, exactly the one that
 fills, may not have that state yet (a checkpoint carries no jailed set, for
 example). `ConnectFault::chain_determined` tells the two classes apart.
 

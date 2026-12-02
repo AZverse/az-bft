@@ -463,10 +463,12 @@ impl ConsensusCore {
     }
 
     /// Reconfiguration admissibility. Chain-determined: members' proofs of
-    /// possession, and operator or evidence authorization against the genesis
-    /// operator set and this epoch's set. Local state or configuration: an
-    /// execution-shaped reconfiguration past the execution handover height
-    /// the host set, returning members jailed until at most this epoch, and
+    /// possession, operator or evidence authorization against the genesis
+    /// operator set and this epoch's set, and an execution-shaped
+    /// reconfiguration below a known handover height. Local state or
+    /// configuration: an execution-shaped reconfiguration while the handover
+    /// is unknown, an operator one past a known handover that is not the
+    /// locked retry, returning members jailed until at most this epoch, and
     /// unconsumed evidence. The locked-transition and epoch-ending rules are
     /// vote rules and are not re-checked here.
     fn reconfig_check(&self, block: &Block) -> Result<(), ConnectFault> {
@@ -478,10 +480,13 @@ impl ConsensusCore {
         }
         if crate::reconfig::is_execution_reconfig(rc) {
             // Its admissibility is the handover height, which the host learns
-            // from execution: without it (or below it) this core cannot tell.
+            // from execution. Unknown, this core cannot tell; known, an
+            // unsigned, evidence-free set below it is invalid on the chain's
+            // own terms.
             return match self.execution_reconfig_from {
                 Some(from) if block.height >= from => Ok(()),
-                _ => Err(ConnectFault::ReconfigLocalState),
+                Some(_) => Err(ConnectFault::Reconfig),
+                None => Err(ConnectFault::ReconfigLocalState),
             };
         }
         if !crate::evidence::verify_reconfig_authorized(
@@ -492,6 +497,19 @@ impl ConsensusCore {
             &self.operator_set,
         ) {
             return Err(ConnectFault::Reconfig);
+        }
+        // From a known handover the set is execution's; only the locked retry
+        // of an operator transition certified before it keeps the operator
+        // path (the vote rule in `reconfig_admissible`). Whether a transition
+        // is locked is local state, so this is a local check.
+        let locked_operator_retry =
+            self.epoch_ending_round.is_some() && self.pending_reconfig.as_ref() == Some(rc);
+        if !locked_operator_retry
+            && self
+                .execution_reconfig_from
+                .is_some_and(|from| block.height >= from)
+        {
+            return Err(ConnectFault::ReconfigLocalState);
         }
         let consumed = rc.evidence.iter().any(|p| {
             let v = &p.vote_a.inner;

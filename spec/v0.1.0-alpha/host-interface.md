@@ -147,6 +147,13 @@ only real tips can be replayed, and the outer signature is checked when the
 proposal is delivered again after its parent connects. The Host's per-peer
 gossip rate limits bound such replays.
 
+Because of that, the Host MUST NOT let the first copy of a pending proposal it
+holds displace another copy of the same proposal that differs in its outer
+signature: it keeps every signature variant (within its bound), or holds a
+copy only after the core accepted it. Otherwise a copy with a junk signature
+that arrives first is the one delivered again on `Connected`; it fails the
+signature check then, and the genuine proposal's late vote is lost.
+
 ## Evidence responsibility
 
 The core detects verified double votes and emits `Equivocation` before any
