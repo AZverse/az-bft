@@ -5,6 +5,33 @@ Semantic Versioning for source releases, including prerelease identifiers.
 
 ## [Unreleased]
 
+### Execution-derived reconfiguration by default (API; behaviour change)
+
+- New `ReconfigAuthority`, set with `ConsensusCore::with_reconfig_authority`
+  and read with `ConsensusCore::reconfig_authority`. The default is
+  `ExecutionDerived`: from genesis every reconfiguration must name the set the
+  host's execution derived (`is_execution_reconfig`). Under it the core stages
+  no `RequestReconfig`, `RequestRemoval` or `RequestJail`, does not vote for a
+  block whose reconfiguration carries an operator signature, evidence or a jail
+  record at any height, retries no locked operator transition, and
+  `execution_reconfig_from()` is always `Some(0)`, whatever
+  `set_execution_reconfig_from` is given.
+- Under `ExecutionDerived` the core votes a reconfiguration only when it equals
+  the set its own host staged with `RequestExecutionReconfig`, or the
+  transition the epoch already certified. A well-formed set that the host did
+  not stage is not voted, and nothing staged means no vote: the core cannot
+  tell which set execution derived. Hosts must stage the derived set on every
+  validator before the proposal that carries it, not only on the leader. The
+  same rule applies from the handover height under `Operator`.
+- `Operator` keeps the operator-signed, evidence-justified and jail
+  reconfigurations, with the optional handover height, for tests, simulations
+  and development networks. It exists only with the new non-default
+  `operator-reconfig` cargo feature, so a build without it cannot select those
+  paths. A host that relied on the old default must enable the feature and pass
+  `ReconfigAuthority::Operator`.
+- No wire change: `Reconfig` keeps its fields, and certificate verification is
+  unchanged.
+
 ### Pending block tree and a single fill path
 
 - The block tree holds pending blocks whose ancestry is not held yet, beside

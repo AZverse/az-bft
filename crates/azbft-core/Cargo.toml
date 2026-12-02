@@ -6,6 +6,12 @@ rust-version.workspace = true
 license.workspace = true
 publish = false
 
+[features]
+# Non-production reconfiguration paths: operator-signed, evidence-justified and
+# jail reconfigurations (`ReconfigAuthority::Operator`). For tests, simulations
+# and development networks. Without it only `ExecutionDerived` exists.
+operator-reconfig = []
+
 [dependencies]
 azbft-types = { package = "azbft-types", path = "../azbft-types" }
 azbft-crypto = { package = "azbft-crypto", path = "../azbft-crypto" }

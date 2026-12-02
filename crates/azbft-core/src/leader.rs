@@ -125,9 +125,7 @@ impl ConsensusCore {
         // From the execution handover an operator request staged earlier can
         // no longer be voted. Drop it unless it is already certified.
         if self.epoch_ending_round.is_none()
-            && self
-                .execution_reconfig_from
-                .is_some_and(|from| context.height >= from)
+            && self.execution_owns(context.height)
             && self
                 .pending_reconfig
                 .as_ref()

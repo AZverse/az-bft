@@ -224,7 +224,7 @@ impl ConsensusCore {
                 // A certified reconfiguration locks the transition contents.
                 // Later operator requests must wait for the next epoch rather
                 // than replace the value honest validators are retrying.
-                if self.epoch_ending_round.is_none() {
+                if self.epoch_ending_round.is_none() && self.operator_requests_allowed() {
                     self.pending_reconfig = Some(Reconfig {
                         next_set: set,
                         evidence: vec![],
@@ -239,6 +239,7 @@ impl ConsensusCore {
                 // staging: the target must be a current validator, the proof must
                 // name that target, and the proof must verify against the current set.
                 if self.epoch_ending_round.is_none()
+                    && self.operator_requests_allowed()
                     && self.vset.contains(&x)
                     && proof.vote_a.inner.voter == x
                     && verify_equivocation_proof(&self.chain, &proof, &self.vset)
@@ -260,6 +261,7 @@ impl ConsensusCore {
                     &Some(jr.clone()),
                 );
                 if self.epoch_ending_round.is_none()
+                    && self.operator_requests_allowed()
                     && self.vset.contains(&jr.offender)
                     && jail_vset == self.vset.without(&jr.offender)
                     && jr.until_epoch > self.epoch
@@ -275,7 +277,7 @@ impl ConsensusCore {
                 Vec::new()
             }
             Event::RequestExecutionReconfig(set) => {
-                if self.epoch_ending_round.is_none() && self.execution_reconfig_from.is_some() {
+                if self.epoch_ending_round.is_none() && self.execution_reconfig_from().is_some() {
                     self.pending_reconfig = Some(Reconfig {
                         next_set: set,
                         evidence: vec![],
@@ -756,6 +758,12 @@ impl ConsensusCore {
         out
     }
 
+    /// Whether the operator, evidence and jail requests may be staged: only
+    /// under the operator authority.
+    pub(crate) fn operator_requests_allowed(&self) -> bool {
+        self.reconfig_authority.is_operator()
+    }
+
     /// Whether `b`'s reconfiguration, if any, is authorized and admissible
     /// (operator or evidence authorization, or the execution handover shape;
     /// unconsumed evidence; proofs of possession; the locked transition).
@@ -767,15 +775,23 @@ impl ConsensusCore {
             // A retry of an operator transition certified before the handover
             // keeps the rules it was certified under; refusing it would leave
             // the locked epoch with no way to end.
-            let locked_operator_retry = self.epoch_ending_round.is_some()
+            // Under `ExecutionDerived` no operator transition can have been
+            // certified, so there is no such retry.
+            let locked_operator_retry = self.reconfig_authority.is_operator()
+                && self.epoch_ending_round.is_some()
                 && self.pending_reconfig.as_ref() == Some(rc)
                 && !crate::reconfig::is_execution_reconfig(rc);
-            let execution_owned = !locked_operator_retry
-                && self
-                    .execution_reconfig_from
-                    .is_some_and(|from| b.height >= from);
+            let execution_owned = !locked_operator_retry && self.execution_owns(b.height);
             if execution_owned {
                 if !crate::reconfig::is_execution_reconfig(rc) {
+                    return false;
+                }
+                // The core cannot tell which set execution derived; its host
+                // can. Vote only for the set this node's own host staged
+                // (`RequestExecutionReconfig`) or the transition this epoch
+                // already certified, never for a well-shaped set a leader
+                // chose. Nothing staged: no vote.
+                if self.pending_reconfig.as_ref() != Some(rc) {
                     return false;
                 }
             } else if !verify_reconfig_authorized(

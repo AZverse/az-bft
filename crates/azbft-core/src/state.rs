@@ -14,6 +14,7 @@ use crate::command::SafetySnapshot;
 use crate::{
     blocktree::{BlockTree, PendingClass, TreeLimits},
     pacemaker::Pacemaker,
+    reconfig::ReconfigAuthority,
 };
 use azbft_crypto::domain::Domain;
 use azbft_safety::SafetyRules;
@@ -228,6 +229,7 @@ pub struct ConsensusCore {
     /// signature, evidence or jail record, and may admit new members. The host
     /// checks that it names the set its own execution derived; the core checks
     /// only the shape. `None` keeps operator authorization at every height.
+    /// Read only under the operator authority.
     pub(crate) execution_reconfig_from: Option<u64>,
     /// The fill path's last emitted step, so each step is emitted once.
     pub(crate) last_fill: Option<crate::pending::FillOutcome>,
@@ -239,6 +241,8 @@ pub struct ConsensusCore {
     pub(crate) halted: Option<Box<crate::command::SafetyHalt>>,
     /// Certified blocks connected over a failed local-state check.
     pub(crate) local_check_overrides: u64,
+    /// Who authorizes a change of the validator set.
+    pub(crate) reconfig_authority: ReconfigAuthority,
 }
 
 impl ConsensusCore {
@@ -348,7 +352,22 @@ impl ConsensusCore {
             live_fill_limit: crate::blocktree::LIVE_FILL_LIMIT,
             halted: None,
             local_check_overrides: 0,
+            reconfig_authority: ReconfigAuthority::default(),
         }
+    }
+
+    /// Sets who authorizes a change of the validator set (a chain constant).
+    /// The default is [`ReconfigAuthority::ExecutionDerived`]; the operator
+    /// keys passed to the constructor are used only under the operator
+    /// authority (`operator-reconfig` feature).
+    pub fn with_reconfig_authority(mut self, authority: ReconfigAuthority) -> Self {
+        self.reconfig_authority = authority;
+        self
+    }
+
+    /// Who authorizes a change of the validator set.
+    pub fn reconfig_authority(&self) -> ReconfigAuthority {
+        self.reconfig_authority
     }
 
     /// Sets the chain-constant operator authority.
@@ -779,13 +798,27 @@ impl ConsensusCore {
 
     /// Hand reconfiguration authority to execution from block `height` on.
     /// A chain constant once known; the host re-applies it on every epoch roll.
+    /// Under [`ReconfigAuthority::ExecutionDerived`] execution already owns
+    /// every height, and this has no effect.
     pub fn set_execution_reconfig_from(&mut self, height: u64) {
         self.execution_reconfig_from = Some(height);
     }
 
-    /// The height set by [`set_execution_reconfig_from`](Self::set_execution_reconfig_from).
+    /// The first height execution owns: 0 under
+    /// [`ReconfigAuthority::ExecutionDerived`], otherwise the height set by
+    /// [`set_execution_reconfig_from`](Self::set_execution_reconfig_from).
     pub fn execution_reconfig_from(&self) -> Option<u64> {
-        self.execution_reconfig_from
+        if self.reconfig_authority.is_operator() {
+            self.execution_reconfig_from
+        } else {
+            Some(0)
+        }
+    }
+
+    /// Whether execution owns the reconfiguration of block `height`.
+    pub(crate) fn execution_owns(&self, height: u64) -> bool {
+        self.execution_reconfig_from()
+            .is_some_and(|from| height >= from)
     }
 
     /// The certified transition this epoch is retrying until it commits, if any.
