@@ -350,7 +350,9 @@ for blocks carrying the exact certified transition: the fresh child in round
 Applying the resulting epoch-change certificate and starting the next epoch is
 a Host lifecycle action described in the recovery specification.
 
-A Host may hand reconfiguration authority to its execution from a block height
+Under the default `ExecutionDerived` authority execution owns every height
+from genesis (`h = 0`), and no other `h` can be set. Under `Operator` a Host
+may hand reconfiguration authority to its execution from a block height
 `h`. A reconfiguration in a block at height `h` or above is then authorized only
 when it carries no operator signature, no evidence and no jail record, and
 names a non-empty set whose BLS keys all have valid proofs of possession; it may

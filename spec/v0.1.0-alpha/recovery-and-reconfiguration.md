@@ -85,7 +85,19 @@ failure at any step rejects the checkpoint; it does not create a new trust root.
 
 ## Reconfiguration
 
-A block may carry a next validator set through one of two authorization paths:
+The core runs under one reconfiguration authority, a chain constant.
+
+Under `ExecutionDerived`, the default, every reconfiguration from genesis names
+the set the Host's execution derived and nothing else: no operator signature,
+no evidence and no jail record. It may admit validators outside the current
+set, and every BLS key it brings in needs a valid proof of possession. Which
+heights carry a reconfiguration and which set it names are execution's
+decision, checked by the Host. The operator, evidence and jail paths below do
+not exist under this authority: their requests are not staged and a block
+carrying one is not voted.
+
+Under `Operator`, meant for tests, simulations and development networks, a
+block may carry a next validator set through one of two authorization paths:
 
 1. an operator authorization over canonical reconfiguration bytes; or
 2. verified equivocation evidence that exactly covers each removed or

@@ -30,9 +30,14 @@ The Host may deliver:
   signed consensus messages;
 - `LocalTimeout(round)`: expiry of a timer previously requested by the core;
 - `PayloadReady { context, payload }`: result of an earlier payload request;
-- `RequestReconfig`: operator-authorized next validator set;
-- `RequestRemoval`: evidence-authorized validator removal;
-- `RequestJail`: operator-authorized temporary removal with a return epoch;
+- `RequestExecutionReconfig`: the next validator set the Host's execution
+  derived;
+- `RequestReconfig`: operator-authorized next validator set (`Operator`
+  authority only);
+- `RequestRemoval`: evidence-authorized validator removal (`Operator`
+  authority only);
+- `RequestJail`: operator-authorized temporary removal with a return epoch
+  (`Operator` authority only);
 - `SyncApply { blocks, commit_qc }`: an already validated synchronization
   segment and its commit QC;
 - `AncestorsFetched { blocks }`: a page of ancestors fetched for a `Fill`,
