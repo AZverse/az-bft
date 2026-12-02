@@ -39,6 +39,11 @@ jobs:
         run: cargo test -p azbft-crypto --features host-extensions,insecure-test-keys
       - name: Locked workspace tests
         run: cargo test --workspace --locked
+      # The non-production operator, evidence and jail reconfiguration paths
+      # are compiled only with this feature; the default build above runs
+      # without them.
+      - name: Operator reconfiguration feature tests
+        run: cargo test -p azbft-core --features operator-reconfig --locked
       - name: Public package gate
         run: cargo test -p azbft-cli --test public_package
 

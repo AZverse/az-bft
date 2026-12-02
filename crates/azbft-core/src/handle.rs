@@ -34,7 +34,6 @@ use crate::event::{Event, LogicalTime};
 use crate::evidence::{
     verify_equivocation_proof, verify_operator_multisig, verify_reconfig_authorized,
 };
-use crate::reconfig::ReconfigAuthority;
 use crate::state::{
     CollectedSig, CollectedTimeout, ConsensusCore, VERIFIED_QC_CACHE, VERIFIED_TIP_CACHE,
 };
@@ -760,9 +759,9 @@ impl ConsensusCore {
     }
 
     /// Whether the operator, evidence and jail requests may be staged: only
-    /// under [`ReconfigAuthority::Operator`].
+    /// under the operator authority.
     pub(crate) fn operator_requests_allowed(&self) -> bool {
-        self.reconfig_authority == ReconfigAuthority::Operator
+        self.reconfig_authority.is_operator()
     }
 
     /// Whether `b`'s reconfiguration, if any, is authorized and admissible
@@ -778,13 +777,21 @@ impl ConsensusCore {
             // the locked epoch with no way to end.
             // Under `ExecutionDerived` no operator transition can have been
             // certified, so there is no such retry.
-            let locked_operator_retry = self.reconfig_authority == ReconfigAuthority::Operator
+            let locked_operator_retry = self.reconfig_authority.is_operator()
                 && self.epoch_ending_round.is_some()
                 && self.pending_reconfig.as_ref() == Some(rc)
                 && !crate::reconfig::is_execution_reconfig(rc);
             let execution_owned = !locked_operator_retry && self.execution_owns(b.height);
             if execution_owned {
                 if !crate::reconfig::is_execution_reconfig(rc) {
+                    return false;
+                }
+                // The core cannot tell which set execution derived; its host
+                // can. Vote only for the set this node's own host staged
+                // (`RequestExecutionReconfig`) or the transition this epoch
+                // already certified, never for a well-shaped set a leader
+                // chose. Nothing staged: no vote.
+                if self.pending_reconfig.as_ref() != Some(rc) {
                     return false;
                 }
             } else if !verify_reconfig_authorized(

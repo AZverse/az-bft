@@ -98,8 +98,13 @@ fn kp_of(kps: &[Kp], id: NodeId) -> &Kp {
 fn core_as(vset: &ValidatorSet, me_idx: usize) -> ConsensusCore {
     let signer = TestSigner(Kp::from_seed(1 + me_idx as u64));
     let operator_pk = Kp::from_seed(999_999).pubkey_bytes();
-    ConsensusCore::with_signer(CHAIN, 0, vset.clone(), 100, Box::new(signer), operator_pk)
-        .with_reconfig_authority(ReconfigAuthority::Operator)
+    let core =
+        ConsensusCore::with_signer(CHAIN, 0, vset.clone(), 100, Box::new(signer), operator_pk);
+    // Operator-mode tests run with the `operator-reconfig` feature; without it
+    // this is the production core.
+    #[cfg(feature = "operator-reconfig")]
+    let core = core.with_reconfig_authority(ReconfigAuthority::Operator);
+    core
 }
 
 /// The epoch-0 vote digest on the test chain.
@@ -1262,6 +1267,7 @@ fn epoch_ending_rejects_ordinary_blocks_past_plus_one() {
     );
 }
 
+#[cfg(feature = "operator-reconfig")]
 #[test]
 fn epoch_ending_votes_for_the_exact_locked_retry_after_timeout() {
     let (kps, vset) = validators();
@@ -1320,6 +1326,7 @@ fn epoch_ending_votes_for_the_exact_locked_retry_after_timeout() {
         );
 }
 
+#[cfg(feature = "operator-reconfig")]
 #[test]
 fn timed_out_boundary_retry_produces_an_existing_wire_epoch_change_cert() {
     let (kps, vset) = validators();
@@ -1489,6 +1496,7 @@ fn high_qc_block_is_the_certified_block() {
     );
 }
 
+#[cfg(feature = "operator-reconfig")]
 #[test]
 fn first_proposal_carries_staged_reconfig() {
     let (kps, vset) = validators();
@@ -1520,6 +1528,7 @@ fn first_proposal_carries_staged_reconfig() {
     );
 }
 
+#[cfg(feature = "operator-reconfig")]
 #[test]
 fn uncertified_reconfig_proposal_keeps_pending_request_retryable() {
     let (kps, vset) = validators();
@@ -1594,6 +1603,7 @@ fn uncertified_reconfig_proposal_keeps_pending_request_retryable() {
     );
 }
 
+#[cfg(feature = "operator-reconfig")]
 #[test]
 fn only_certified_reconfig_sets_ending_guard_and_clears_pending() {
     let (kps, vset) = validators();
@@ -1653,6 +1663,7 @@ fn only_certified_reconfig_sets_ending_guard_and_clears_pending() {
     );
 }
 
+#[cfg(feature = "operator-reconfig")]
 #[test]
 fn leader_reemits_locked_reconfig_once_epoch_is_ending() {
     let (kps, vset) = validators();
@@ -2702,6 +2713,7 @@ fn forged_evidence_removal_not_voted() {
 /// Evidence-based removal: A proposal whose reconfig carries VALID, RELEVANT evidence
 /// (the equivocator is removed by the reconfig) MUST be voted on. This is
 /// the control case proving the gate doesn't over-reject.
+#[cfg(feature = "operator-reconfig")]
 #[test]
 fn valid_evidence_removal_voted() {
     let (kps, vset) = validators();
@@ -2912,7 +2924,9 @@ fn execution_follower(kps: &[Kp], vset: &ValidatorSet, from: Option<u64>) -> Con
 }
 
 /// From the handover height an unsigned reconfiguration that admits a new
-/// member is voted; before it, or without a handover, the same block is not.
+/// member, and that the host staged, is voted; before it, or without a
+/// handover, the same block is not.
+#[cfg(feature = "operator-reconfig")]
 #[test]
 fn execution_owns_the_set_from_the_handover_height() {
     let (kps, vset) = validators();
@@ -2925,12 +2939,15 @@ fn execution_owns_the_set_from_the_handover_height() {
         )
     };
 
+    let staged = Event::RequestExecutionReconfig(execution_next_set(&kps));
     let mut owned = execution_follower(&kps, &vset, Some(1));
+    let _ = owned.handle(staged.clone(), 0);
     let out = owned.handle(Event::Proposal(proposal()), 0);
     assert!(voted(&out), "block 1 at the handover height: {out:?}");
 
     for from in [None, Some(2)] {
         let mut before = execution_follower(&kps, &vset, from);
+        let _ = before.handle(staged.clone(), 0);
         let out = before.handle(Event::Proposal(proposal()), 0);
         assert!(!voted(&out), "handover {from:?}: {out:?}");
     }
@@ -2938,6 +2955,7 @@ fn execution_owns_the_set_from_the_handover_height() {
 
 /// Once execution owns the set, an operator signature no longer authorizes
 /// anything, and neither do evidence or jail terms.
+#[cfg(feature = "operator-reconfig")]
 #[test]
 fn execution_reconfig_carries_nothing_but_the_set() {
     let (kps, vset) = validators();
@@ -2993,6 +3011,8 @@ fn execution_reconfig_still_needs_proofs_of_possession() {
     members[0].bls_pop = vec![2; 96];
     let rc = execution_reconfig(ValidatorSet::new_members(members));
     let mut owned = execution_follower(&kps, &vset, Some(1));
+    // Staged, so only the missing proof of possession can refuse it.
+    let _ = owned.handle(Event::RequestExecutionReconfig(rc.next_set.clone()), 0);
     let out = owned.handle(
         Event::Proposal(make_reconfig_proposal(&kps, &vset, rc, b"pop")),
         0,
@@ -3002,6 +3022,7 @@ fn execution_reconfig_still_needs_proofs_of_possession() {
 
 /// The host stages execution's set; the leader's next block carries it
 /// unsigned. Without a handover height the request is ignored.
+#[cfg(feature = "operator-reconfig")]
 #[test]
 fn a_staged_execution_set_rides_on_the_next_proposal() {
     let (kps, vset) = validators();
@@ -3032,6 +3053,7 @@ fn a_staged_execution_set_rides_on_the_next_proposal() {
 
 /// From the handover an operator request staged earlier is not proposed;
 /// before it, it still is.
+#[cfg(feature = "operator-reconfig")]
 #[test]
 fn a_staged_operator_request_is_dropped_from_the_handover() {
     let (kps, vset) = validators();
@@ -3064,6 +3086,7 @@ fn a_staged_operator_request_is_dropped_from_the_handover() {
 
 /// An operator transition certified before the handover is retried after
 /// it under the rules it was certified under.
+#[cfg(feature = "operator-reconfig")]
 #[test]
 fn a_transition_locked_before_the_handover_can_still_end() {
     let (kps, vset) = validators();
@@ -3212,6 +3235,7 @@ fn forged_operator_sig_not_voted() {
 
 /// Valid authorization: A reconfig with a VALID operator signature MUST be voted on.
 /// (Control case — the gate should not over-reject.)
+#[cfg(feature = "operator-reconfig")]
 #[test]
 fn operator_signed_reconfig_voted() {
     let (kps, vset) = validators();
@@ -3265,11 +3289,13 @@ fn boundary_reconfig(next_set: ValidatorSet) -> Reconfig {
     }
 }
 
+#[cfg(feature = "operator-reconfig")]
 fn sent_a_vote(out: &[Command]) -> bool {
     out.iter()
         .any(|c| matches!(c, Command::Send(_, ConsensusMessage::Vote(_))))
 }
 
+#[cfg(feature = "operator-reconfig")]
 fn emitted_a_commit(out: &[Command]) -> bool {
     out.iter().any(|c| matches!(c, Command::Commit(_)))
 }
@@ -3285,6 +3311,7 @@ fn emitted_a_commit(out: &[Command]) -> bool {
 /// same event lock this node on A. The tree now holds a certified block
 /// whose reconfig differs from the lock, which is exactly what the gate is
 /// for.
+#[cfg(feature = "operator-reconfig")]
 #[test]
 fn boundary_conflict_gate_is_reached_by_proposal_arrival_order() {
     let (kps, vset) = validators();
@@ -3371,6 +3398,7 @@ fn boundary_conflict_gate_is_reached_by_proposal_arrival_order() {
 /// unsafe. `SyncApply` inserts blocks after header validation only; it has
 /// no reconfig gate of its own, so `process_qc`'s is the only thing standing
 /// between a synced conflicting transition and this node's lock.
+#[cfg(feature = "operator-reconfig")]
 #[test]
 fn boundary_conflict_gate_is_reached_by_sync_apply() {
     let (kps, vset) = validators();
@@ -3449,6 +3477,7 @@ fn boundary_conflict_gate_is_reached_by_sync_apply() {
 /// without the filter. Here the boundary two-chain commit lands in the same
 /// batch as this node's vote for the committing block, so the filter has
 /// something to drop and removing it fails the test.
+#[cfg(feature = "operator-reconfig")]
 #[test]
 fn boundary_commit_batch_drops_a_live_vote() {
     let (kps, vset) = validators();
@@ -3535,6 +3564,7 @@ fn boundary_commit_batch_drops_a_live_vote() {
 /// Dropping the request is deliberate, not an oversight: the operator sees
 /// exactly what it saw before this PR, and queuing it would mean a stale
 /// request activating in an epoch nobody asked it for.
+#[cfg(feature = "operator-reconfig")]
 #[test]
 fn late_operator_request_cannot_replace_the_certified_lock() {
     let (kps, vset) = validators();
@@ -5398,6 +5428,8 @@ mod tail_fork_rules;
 
 // ---- reconfiguration authority: execution-derived by default ----
 
+use crate::reconfig::ReconfigAuthority;
+
 /// A core built without choosing an authority, as a production host builds
 /// it: the operator keys it was given are the test operator's.
 fn default_core_as(vset: &ValidatorSet, me_idx: usize) -> ConsensusCore {
@@ -5414,10 +5446,11 @@ fn default_core_as(vset: &ValidatorSet, me_idx: usize) -> ConsensusCore {
     .with_operator_set(OperatorSet::single(operator.pubkey_bytes()))
 }
 
-/// The three retired reconfiguration shapes, each valid under the operator
-/// rules: an operator-signed change, an evidence-justified removal and an
-/// operator-signed jail. `offender` is the member removed by the last two.
-fn retired_reconfigs(vset: &ValidatorSet, offender: &Kp) -> [(&'static str, Reconfig); 3] {
+/// The retired reconfiguration shapes, each valid under the operator rules,
+/// each carrying exactly one retired element: an operator signature,
+/// evidence, or a jail record (unsigned, so that only the record is retired).
+/// `offender` is the member they remove.
+fn retired_reconfigs(vset: &ValidatorSet, offender: &Kp) -> [(&'static str, Reconfig); 4] {
     let operator = Kp::from_seed(999_999);
     let next = vset.without(&offender.node_id());
     let signed = Reconfig {
@@ -5435,7 +5468,11 @@ fn retired_reconfigs(vset: &ValidatorSet, offender: &Kp) -> [(&'static str, Reco
         offender: offender.node_id(),
         until_epoch: 2,
     });
-    let jailed = Reconfig {
+    let jail_only = Reconfig {
+        jail: jail.clone(),
+        ..execution_reconfig(next.clone())
+    };
+    let signed_jail = Reconfig {
         operator_sig: Some(operator.sign(
             Domain::Reconfig,
             &azbft_types::reconfig_signing_bytes_jail(&CHAIN, &next, 0, &jail),
@@ -5446,7 +5483,8 @@ fn retired_reconfigs(vset: &ValidatorSet, offender: &Kp) -> [(&'static str, Reco
     [
         ("operator", signed),
         ("evidence", removal),
-        ("jail", jailed),
+        ("jail", jail_only),
+        ("signed jail", signed_jail),
     ]
 }
 
@@ -5462,96 +5500,30 @@ fn follower_and_offender(kps: &[Kp], vset: &ValidatorSet) -> (usize, usize) {
     (me_idx, offender)
 }
 
-/// Without a choice the core is execution-derived from genesis, and no
-/// handover height moves that.
-#[test]
-fn the_default_authority_is_execution_derived_from_genesis() {
-    let (_, vset) = validators();
-    let mut core = default_core_as(&vset, 0);
-    assert_eq!(
-        core.reconfig_authority(),
-        ReconfigAuthority::ExecutionDerived
-    );
-    assert_eq!(core.execution_reconfig_from(), Some(0));
-    core.set_execution_reconfig_from(5);
-    assert_eq!(core.execution_reconfig_from(), Some(0));
-    assert!(core.execution_owns(0));
-
-    let operator = core_as(&vset, 0);
-    assert_eq!(operator.reconfig_authority(), ReconfigAuthority::Operator);
-    assert_eq!(operator.execution_reconfig_from(), None);
-}
-
-/// The control: under `Operator` each retired shape is voted at block 1.
-#[test]
-fn the_operator_authority_still_votes_the_retired_shapes() {
-    let (kps, vset) = validators();
-    let (me_idx, offender) = follower_and_offender(&kps, &vset);
-    for (name, rc) in retired_reconfigs(&vset, &kps[offender]) {
-        let mut core = core_as(&vset, me_idx);
-        let out = core.handle(
-            Event::Proposal(make_reconfig_proposal(&kps, &vset, rc, name.as_bytes())),
-            0,
-        );
-        assert!(voted(&out), "{name}: {out:?}");
+/// The reconfiguration the leader of round 1 proposes after `request`.
+fn proposed_after(core: &mut ConsensusCore, request: Option<Event>) -> Option<Option<Reconfig>> {
+    if let Some(request) = request {
+        let _ = core.handle(request, 0);
     }
-}
-
-/// Execution-derived: a block carrying an operator signature, evidence or a
-/// jail record is not voted, although the operator keys it was signed with
-/// are the core's own, and although the host tried to set a later handover.
-/// A plain execution reconfiguration with a new member is voted.
-#[test]
-fn execution_derived_never_votes_a_retired_shape() {
-    let (kps, vset) = validators();
-    let (me_idx, offender) = follower_and_offender(&kps, &vset);
-    for (name, rc) in retired_reconfigs(&vset, &kps[offender]) {
-        for handover in [None, Some(2)] {
-            let mut core = default_core_as(&vset, me_idx);
-            if let Some(height) = handover {
-                core.set_execution_reconfig_from(height);
-            }
-            let out = core.handle(
-                Event::Proposal(make_reconfig_proposal(
-                    &kps,
-                    &vset,
-                    rc.clone(),
-                    name.as_bytes(),
-                )),
-                0,
-            );
-            assert!(!voted(&out), "{name}, handover {handover:?}: {out:?}");
+    let _ = core.start();
+    let out = handle_payload_ready(core, Round(1), b"p".to_vec(), 0);
+    out.iter().find_map(|c| match c {
+        Command::Broadcast(ConsensusMessage::Proposal(sp)) => {
+            Some(sp.inner.tip.block.reconfig.clone())
         }
-    }
-    let mut core = default_core_as(&vset, me_idx);
-    let out = core.handle(
-        Event::Proposal(make_reconfig_proposal(
-            &kps,
-            &vset,
-            execution_reconfig(execution_next_set(&kps)),
-            b"execution",
-        )),
-        0,
-    );
-    assert!(voted(&out), "{out:?}");
+        _ => None,
+    })
 }
 
-/// Execution-derived: the operator, evidence and jail requests stage nothing,
-/// and the leader's next block carries no reconfiguration. Under `Operator`
-/// each is staged and proposed.
-#[test]
-fn execution_derived_stages_no_retired_request() {
-    let (kps, vset) = validators();
-    let leader1 = vset.leader(Round(1));
-    let leader_idx = kps.iter().position(|k| k.node_id() == leader1).unwrap();
-    let offender = kps.iter().find(|k| k.node_id() != leader1).unwrap();
+/// The three retired requests, each valid under the operator rules.
+fn retired_requests(vset: &ValidatorSet, offender: &Kp) -> [(&'static str, Event); 3] {
     let operator = Kp::from_seed(999_999);
     let next = vset.without(&offender.node_id());
     let jail = JailRecord {
         offender: offender.node_id(),
         until_epoch: 2,
     };
-    let requests = [
+    [
         (
             "operator",
             Event::RequestReconfig(
@@ -5579,61 +5551,126 @@ fn execution_derived_stages_no_retired_request() {
                         &Some(jail.clone()),
                     ),
                 ),
-                jail.clone(),
+                jail,
             ),
         ),
-    ];
-    for (name, request) in requests {
-        for (authority, staged) in [
-            (ReconfigAuthority::ExecutionDerived, false),
-            (ReconfigAuthority::Operator, true),
-        ] {
-            let mut core = default_core_as(&vset, leader_idx).with_reconfig_authority(authority);
-            let _ = core.handle(request.clone(), 0);
-            assert_eq!(
-                core.pending_reconfig.is_some(),
-                staged,
-                "{name} under {authority:?}"
+    ]
+}
+
+/// Without a choice the core is execution-derived from genesis, and no
+/// handover height moves that.
+#[test]
+fn the_default_authority_is_execution_derived_from_genesis() {
+    let (_, vset) = validators();
+    let mut core = default_core_as(&vset, 0);
+    assert_eq!(
+        core.reconfig_authority(),
+        ReconfigAuthority::ExecutionDerived
+    );
+    assert!(!core.reconfig_authority().is_operator());
+    assert_eq!(core.execution_reconfig_from(), Some(0));
+    core.set_execution_reconfig_from(5);
+    assert_eq!(core.execution_reconfig_from(), Some(0));
+    assert!(core.execution_owns(0));
+}
+
+/// Execution-derived: a block carrying an operator signature, evidence or a
+/// jail record is not voted, although the operator keys it was signed with
+/// are the core's own, although the host tried to set a later handover, and
+/// although the host staged exactly that block's set.
+#[test]
+fn execution_derived_never_votes_a_retired_shape() {
+    let (kps, vset) = validators();
+    let (me_idx, offender) = follower_and_offender(&kps, &vset);
+    for (name, rc) in retired_reconfigs(&vset, &kps[offender]) {
+        for handover in [None, Some(2)] {
+            let mut core = default_core_as(&vset, me_idx);
+            if let Some(height) = handover {
+                core.set_execution_reconfig_from(height);
+            }
+            let _ = core.handle(Event::RequestExecutionReconfig(rc.next_set.clone()), 0);
+            let out = core.handle(
+                Event::Proposal(make_reconfig_proposal(
+                    &kps,
+                    &vset,
+                    rc.clone(),
+                    name.as_bytes(),
+                )),
+                0,
             );
-            let _ = core.start();
-            let out = handle_payload_ready(&mut core, Round(1), b"p".to_vec(), 0);
-            let carried = out.iter().find_map(|c| match c {
-                Command::Broadcast(ConsensusMessage::Proposal(sp)) => {
-                    Some(sp.inner.tip.block.reconfig.is_some())
-                }
-                _ => None,
-            });
-            assert_eq!(carried, Some(staged), "{name} under {authority:?}");
+            assert!(!voted(&out), "{name}, handover {handover:?}: {out:?}");
         }
     }
 }
 
+/// Execution-derived: the set this node's own host staged is voted, new
+/// member and all. A well-formed set the host did not stage, or none staged,
+/// is not: the core cannot tell what execution derived, so a leader's choice
+/// is not enough.
+#[test]
+fn execution_derived_votes_only_the_set_its_host_staged() {
+    let (kps, vset) = validators();
+    let (me_idx, _) = follower_and_offender(&kps, &vset);
+    let derived = execution_next_set(&kps);
+    let other = vset_from(
+        kps.iter()
+            .take(3)
+            .map(|k| (k.node_id(), k.pubkey_bytes(), 1u64))
+            .collect(),
+    );
+    let vote_on = |staged: Option<&ValidatorSet>, proposed: &ValidatorSet| {
+        let mut core = default_core_as(&vset, me_idx);
+        if let Some(set) = staged {
+            let _ = core.handle(Event::RequestExecutionReconfig(set.clone()), 0);
+        }
+        let out = core.handle(
+            Event::Proposal(make_reconfig_proposal(
+                &kps,
+                &vset,
+                execution_reconfig(proposed.clone()),
+                b"execution",
+            )),
+            0,
+        );
+        voted(&out)
+    };
+    assert!(vote_on(Some(&derived), &derived), "the staged set");
+    assert!(!vote_on(None, &derived), "nothing staged");
+    assert!(!vote_on(Some(&derived), &other), "another well-formed set");
+    assert!(!vote_on(Some(&other), &derived), "another staged set");
+}
+
+/// Execution-derived: the operator, evidence and jail requests stage nothing,
+/// and the leader's next block carries no reconfiguration.
+#[test]
+fn execution_derived_stages_no_retired_request() {
+    let (kps, vset) = validators();
+    let leader1 = vset.leader(Round(1));
+    let leader_idx = kps.iter().position(|k| k.node_id() == leader1).unwrap();
+    let offender = kps.iter().find(|k| k.node_id() != leader1).unwrap();
+    for (name, request) in retired_requests(&vset, offender) {
+        let mut core = default_core_as(&vset, leader_idx);
+        let _ = core.handle(request.clone(), 0);
+        assert!(core.pending_reconfig.is_none(), "{name}");
+        assert_eq!(proposed_after(&mut core, None), Some(None), "{name}");
+    }
+}
+
 /// Execution-derived: an operator transition presented as locked is not
-/// retried, unlike under `Operator` (a_transition_locked_before_the_handover_can_still_end).
+/// retried.
 #[test]
 fn execution_derived_retries_no_locked_operator_transition() {
     let (kps, vset) = validators();
     let (me_idx, offender) = follower_and_offender(&kps, &vset);
     let [(_, signed), ..] = retired_reconfigs(&vset, &kps[offender]);
-    for (authority, retried) in [
-        (ReconfigAuthority::ExecutionDerived, false),
-        (ReconfigAuthority::Operator, true),
-    ] {
-        let mut locked = default_core_as(&vset, me_idx).with_reconfig_authority(authority);
-        locked.set_execution_reconfig_from(1);
-        locked.pending_reconfig = Some(signed.clone());
-        locked.epoch_ending_round = Some(Round(0));
-        let out = locked.handle(
-            Event::Proposal(make_reconfig_proposal(
-                &kps,
-                &vset,
-                signed.clone(),
-                b"retry",
-            )),
-            0,
-        );
-        assert_eq!(voted(&out), retried, "{authority:?}: {out:?}");
-    }
+    let mut locked = default_core_as(&vset, me_idx);
+    locked.pending_reconfig = Some(signed.clone());
+    locked.epoch_ending_round = Some(Round(0));
+    let out = locked.handle(
+        Event::Proposal(make_reconfig_proposal(&kps, &vset, signed, b"retry")),
+        0,
+    );
+    assert!(!voted(&out), "{out:?}");
 }
 
 /// Execution-derived: however an operator reconfiguration got staged, the
@@ -5645,22 +5682,9 @@ fn execution_derived_leader_drops_a_staged_operator_reconfig() {
     let leader_idx = kps.iter().position(|k| k.node_id() == leader1).unwrap();
     let offender = kps.iter().find(|k| k.node_id() != leader1).unwrap();
     let [(_, signed), ..] = retired_reconfigs(&vset, offender);
-    for (authority, proposed) in [
-        (ReconfigAuthority::ExecutionDerived, false),
-        (ReconfigAuthority::Operator, true),
-    ] {
-        let mut core = default_core_as(&vset, leader_idx).with_reconfig_authority(authority);
-        core.pending_reconfig = Some(signed.clone());
-        let _ = core.start();
-        let out = handle_payload_ready(&mut core, Round(1), b"p".to_vec(), 0);
-        let carried = out.iter().find_map(|c| match c {
-            Command::Broadcast(ConsensusMessage::Proposal(sp)) => {
-                Some(sp.inner.tip.block.reconfig.is_some())
-            }
-            _ => None,
-        });
-        assert_eq!(carried, Some(proposed), "{authority:?}");
-    }
+    let mut core = default_core_as(&vset, leader_idx);
+    core.pending_reconfig = Some(signed);
+    assert_eq!(proposed_after(&mut core, None), Some(None));
 }
 
 /// Execution-derived: the host's execution set is staged and proposed from
@@ -5672,14 +5696,98 @@ fn execution_derived_proposes_the_execution_set_from_genesis() {
     let leader_idx = kps.iter().position(|k| k.node_id() == leader1).unwrap();
     let next = execution_next_set(&kps);
     let mut core = default_core_as(&vset, leader_idx);
-    let _ = core.handle(Event::RequestExecutionReconfig(next.clone()), 0);
-    let _ = core.start();
-    let out = handle_payload_ready(&mut core, Round(1), b"p".to_vec(), 0);
-    let carried = out.iter().find_map(|c| match c {
-        Command::Broadcast(ConsensusMessage::Proposal(sp)) => {
-            Some(sp.inner.tip.block.reconfig.clone())
+    assert_eq!(
+        proposed_after(
+            &mut core,
+            Some(Event::RequestExecutionReconfig(next.clone()))
+        ),
+        Some(Some(execution_reconfig(next)))
+    );
+}
+
+/// The non-production operator authority: each control below shows the
+/// execution-derived refusal is the authority's doing.
+#[cfg(feature = "operator-reconfig")]
+mod operator_authority {
+    use super::*;
+
+    fn operator_core_as(vset: &ValidatorSet, me_idx: usize) -> ConsensusCore {
+        default_core_as(vset, me_idx).with_reconfig_authority(ReconfigAuthority::Operator)
+    }
+
+    #[test]
+    fn the_operator_authority_is_explicit() {
+        let (_, vset) = validators();
+        let core = operator_core_as(&vset, 0);
+        assert_eq!(core.reconfig_authority(), ReconfigAuthority::Operator);
+        assert!(core.reconfig_authority().is_operator());
+        assert_eq!(core.execution_reconfig_from(), None);
+    }
+
+    /// Each retired shape is voted at block 1 under the operator rules.
+    #[test]
+    fn the_operator_authority_still_votes_the_retired_shapes() {
+        let (kps, vset) = validators();
+        let (me_idx, offender) = follower_and_offender(&kps, &vset);
+        for (name, rc) in retired_reconfigs(&vset, &kps[offender]) {
+            if name == "jail" {
+                // An unsigned jail record has no operator authorization.
+                continue;
+            }
+            let mut core = operator_core_as(&vset, me_idx);
+            let out = core.handle(
+                Event::Proposal(make_reconfig_proposal(&kps, &vset, rc, name.as_bytes())),
+                0,
+            );
+            assert!(voted(&out), "{name}: {out:?}");
         }
-        _ => None,
-    });
-    assert_eq!(carried, Some(Some(execution_reconfig(next))));
+    }
+
+    /// Each retired request is staged and proposed under the operator rules.
+    #[test]
+    fn the_operator_authority_stages_each_retired_request() {
+        let (kps, vset) = validators();
+        let leader1 = vset.leader(Round(1));
+        let leader_idx = kps.iter().position(|k| k.node_id() == leader1).unwrap();
+        let offender = kps.iter().find(|k| k.node_id() != leader1).unwrap();
+        for (name, request) in retired_requests(&vset, offender) {
+            let mut core = operator_core_as(&vset, leader_idx);
+            let _ = core.handle(request, 0);
+            assert!(core.pending_reconfig.is_some(), "{name}");
+            assert!(
+                matches!(proposed_after(&mut core, None), Some(Some(_))),
+                "{name}"
+            );
+        }
+    }
+
+    /// A locked operator transition is retried under the operator rules.
+    #[test]
+    fn the_operator_authority_retries_a_locked_operator_transition() {
+        let (kps, vset) = validators();
+        let (me_idx, offender) = follower_and_offender(&kps, &vset);
+        let [(_, signed), ..] = retired_reconfigs(&vset, &kps[offender]);
+        let mut locked = operator_core_as(&vset, me_idx);
+        locked.set_execution_reconfig_from(1);
+        locked.pending_reconfig = Some(signed.clone());
+        locked.epoch_ending_round = Some(Round(0));
+        let out = locked.handle(
+            Event::Proposal(make_reconfig_proposal(&kps, &vset, signed, b"retry")),
+            0,
+        );
+        assert!(voted(&out), "{out:?}");
+    }
+
+    /// The leader still proposes a staged operator reconfiguration.
+    #[test]
+    fn the_operator_leader_proposes_a_staged_operator_reconfig() {
+        let (kps, vset) = validators();
+        let leader1 = vset.leader(Round(1));
+        let leader_idx = kps.iter().position(|k| k.node_id() == leader1).unwrap();
+        let offender = kps.iter().find(|k| k.node_id() != leader1).unwrap();
+        let [(_, signed), ..] = retired_reconfigs(&vset, offender);
+        let mut core = operator_core_as(&vset, leader_idx);
+        core.pending_reconfig = Some(signed.clone());
+        assert_eq!(proposed_after(&mut core, None), Some(Some(signed)));
+    }
 }

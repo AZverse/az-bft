@@ -625,6 +625,7 @@ fn v4_a_reproposed_tip_must_have_been_authored_by_its_rounds_leader() {
     assert_eq!(vote_round(&out, &wrong), None);
 }
 
+#[cfg(feature = "operator-reconfig")]
 #[test]
 fn v5_the_epoch_gate_refuses_an_ordinary_reproposal_past_the_boundary() {
     let f = fixture();

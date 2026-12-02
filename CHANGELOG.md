@@ -16,10 +16,19 @@ Semantic Versioning for source releases, including prerelease identifiers.
   record at any height, retries no locked operator transition, and
   `execution_reconfig_from()` is always `Some(0)`, whatever
   `set_execution_reconfig_from` is given.
+- Under `ExecutionDerived` the core votes a reconfiguration only when it equals
+  the set its own host staged with `RequestExecutionReconfig`, or the
+  transition the epoch already certified. A well-formed set that the host did
+  not stage is not voted, and nothing staged means no vote: the core cannot
+  tell which set execution derived. Hosts must stage the derived set on every
+  validator before the proposal that carries it, not only on the leader. The
+  same rule applies from the handover height under `Operator`.
 - `Operator` keeps the operator-signed, evidence-justified and jail
   reconfigurations, with the optional handover height, for tests, simulations
-  and development networks. A host that relied on the old default must now
-  pass `ReconfigAuthority::Operator`.
+  and development networks. It exists only with the new non-default
+  `operator-reconfig` cargo feature, so a build without it cannot select those
+  paths. A host that relied on the old default must enable the feature and pass
+  `ReconfigAuthority::Operator`.
 - No wire change: `Reconfig` keeps its fields, and certificate verification is
   unchanged.
 

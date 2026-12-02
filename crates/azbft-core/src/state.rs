@@ -230,7 +230,7 @@ pub struct ConsensusCore {
     /// signature, evidence or jail record, and may admit new members. The host
     /// checks that it names the set its own execution derived; the core checks
     /// only the shape. `None` keeps operator authorization at every height.
-    /// Read only under [`ReconfigAuthority::Operator`].
+    /// Read only under the operator authority.
     pub(crate) execution_reconfig_from: Option<u64>,
     /// The fill path's last emitted step, so each step is emitted once.
     pub(crate) last_fill: Option<crate::pending::FillOutcome>,
@@ -359,8 +359,8 @@ impl ConsensusCore {
 
     /// Sets who authorizes a change of the validator set (a chain constant).
     /// The default is [`ReconfigAuthority::ExecutionDerived`]; the operator
-    /// keys passed to the constructor are used only under
-    /// [`ReconfigAuthority::Operator`].
+    /// keys passed to the constructor are used only under the operator
+    /// authority (`operator-reconfig` feature).
     pub fn with_reconfig_authority(mut self, authority: ReconfigAuthority) -> Self {
         self.reconfig_authority = authority;
         self
@@ -809,9 +809,10 @@ impl ConsensusCore {
     /// [`ReconfigAuthority::ExecutionDerived`], otherwise the height set by
     /// [`set_execution_reconfig_from`](Self::set_execution_reconfig_from).
     pub fn execution_reconfig_from(&self) -> Option<u64> {
-        match self.reconfig_authority {
-            ReconfigAuthority::ExecutionDerived => Some(0),
-            ReconfigAuthority::Operator => self.execution_reconfig_from,
+        if self.reconfig_authority.is_operator() {
+            self.execution_reconfig_from
+        } else {
+            Some(0)
         }
     }
 

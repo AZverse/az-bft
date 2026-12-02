@@ -28,22 +28,22 @@ pub enum Event {
         payload: Vec<u8>,
     },
     /// Stages an operator-signed reconfiguration. Ignored unless the core runs
-    /// under [`ReconfigAuthority::Operator`](crate::ReconfigAuthority::Operator).
+    /// under the operator authority (`operator-reconfig` feature).
     RequestReconfig(ValidatorSet, Vec<u8>),
     /// Operator-submitted, evidence-justified removal of a single misbehaving
     /// validator. The core validates (target in current set + proof names it +
     /// proof verifies) before staging a `Reconfig`; invalid submissions are
     /// silently dropped. Ignored unless the core runs under
-    /// [`ReconfigAuthority::Operator`](crate::ReconfigAuthority::Operator).
+    /// the operator authority (`operator-reconfig` feature).
     RequestRemoval(NodeId, EquivocationProof),
     /// Stages an operator-authorized temporary removal. The supplied set must
     /// exclude the offender and the jail terms are covered by the signature.
     /// Ignored unless the core runs under
-    /// [`ReconfigAuthority::Operator`](crate::ReconfigAuthority::Operator).
+    /// the operator authority (`operator-reconfig` feature).
     RequestJail(ValidatorSet, Vec<u8>, JailRecord),
     /// Stages the set the host's execution derived for the coming epoch. It
     /// carries no operator signature. Under
-    /// [`ReconfigAuthority::Operator`](crate::ReconfigAuthority::Operator) it
+    /// the operator authority (`operator-reconfig` feature) it
     /// is ignored until the host has set
     /// [`ConsensusCore::set_execution_reconfig_from`](crate::ConsensusCore::set_execution_reconfig_from).
     RequestExecutionReconfig(ValidatorSet),

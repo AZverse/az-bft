@@ -39,8 +39,9 @@ host effect as a no-op.
 ## Known limitations
 
 - Operator-signed, evidence-justified and jail reconfigurations exist only
-  under `ReconfigAuthority::Operator`, which is meant for tests, simulations
-  and development networks. The default, `ExecutionDerived`, accepts only the
+  under `ReconfigAuthority::Operator`, which is compiled only with the
+  `operator-reconfig` feature and is meant for tests, simulations and
+  development networks. The default, `ExecutionDerived`, accepts only the
   validator set the host's execution derived. The two limitations below apply
   only under `Operator`.
 - Jailed-validator state is not carried in checkpoints. A catching-up validator
