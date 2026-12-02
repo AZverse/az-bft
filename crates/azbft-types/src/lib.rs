@@ -29,7 +29,7 @@ pub use cert::{
 };
 pub use checkpoint::Checkpoint;
 pub use consensus_message::{ConsensusMessage, Signed};
-pub use evidence::EquivocationProof;
+pub use evidence::{EquivocationProof, TipEquivocation};
 pub use ids::*;
 pub use leader_schedule::LeaderSchedule;
 pub use reconfig::{

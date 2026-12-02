@@ -15,7 +15,7 @@ mod world;
 pub use adversary::DevnetFault;
 pub use conformance::{build_fixture_set, fixture_chain, FixtureArtifact, FixtureError};
 pub use transcript::{DevnetTranscript, FinalizedRecord, TRANSCRIPT_VERSION};
-pub use world::DevnetReport;
+pub use world::{DevnetReport, FillStats};
 
 /// Canonical mock payload for a logical consensus round.
 /// The genesis hash of the deterministic devnet with `seed`, bound into every

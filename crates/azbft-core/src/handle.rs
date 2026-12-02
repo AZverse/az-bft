@@ -58,10 +58,14 @@ fn command_execution_class(command: &Command) -> u8 {
         // as a defensive statement of the invariant: safety watermarks must be
         // durable before every network output that can depend on them.
         Command::Persist(_) => 0,
+        // The core emits a halt alone; listed for exhaustiveness.
+        Command::SafetyHalt(_) => 0,
         // Evidence retention is cheap and stays ahead of network output so the
         // new vote-before-commit crash window does not also widen the window in
         // which locally-detected equivocation evidence can be lost.
-        Command::Equivocation(_) => 1,
+        Command::Equivocation(_) | Command::TipEquivocation(_) => 1,
+        // Fault attribution is local bookkeeping about the event just handled.
+        Command::PeerFault(_) => 1,
         // Arm/cancel the local pacemaker before sending. Neither operation
         // depends on a committed-block append, and an fsync must not defer it.
         Command::SetTimer(_, _) | Command::CancelTimer => 2,
@@ -76,6 +80,9 @@ fn command_execution_class(command: &Command) -> u8 {
         // Payload construction can await an external payload provider in the
         // host, so it must not become a new obstacle in front of a ready vote.
         Command::CreatePayload { .. } => 5,
+        // Fill requests and re-delivery of connected proposals are host
+        // network and scheduling work that depends on nothing above.
+        Command::Fill(_) | Command::FillTooFar { .. } | Command::Connected(_) => 5,
     }
 }
 
@@ -103,8 +110,12 @@ impl ConsensusCore {
     /// round timer.
     pub fn start(&mut self) -> Vec<Command> {
         let mut out = Vec::new();
+        if self.halted.is_some() {
+            return out;
+        }
         self.enter_round(self.round, &mut out);
         self.withhold_signed_output(&mut out);
+        self.emit_fill(&mut out);
         out
     }
 
@@ -138,8 +149,16 @@ impl ConsensusCore {
     /// is unchanged, the batch is returned verbatim (no `Persist`), preserving
     /// the pre-persistence command stream exactly.
     pub fn handle(&mut self, ev: Event, now: LogicalTime) -> Vec<Command> {
+        // A halted core handles nothing: a quorum certified an invalid block.
+        if self.halted.is_some() {
+            return Vec::new();
+        }
         let before = self.safety_snapshot();
         let mut cmds = self.handle_inner(ev, now);
+        if let Some(halt) = &self.halted {
+            return vec![Command::SafetyHalt(halt.clone())];
+        }
+        self.emit_fill(&mut cmds);
         // Once this batch commits a reconfiguration, the host is about to
         // replace this epoch's core. Do not let command reordering publish a
         // vote, timeout, proposal, or payload request from the retired epoch
@@ -186,9 +205,9 @@ impl ConsensusCore {
             Event::RemoteTimeout(st) => self.on_remote_timeout(st),
             Event::RoundRecovery(srr) => self.on_round_recovery(srr),
             Event::NoEndorsement(sne) => self.on_no_endorsement(sne),
-            Event::AncestorsImported => {
+            Event::AncestorsFetched { blocks } => {
                 let mut out = Vec::new();
-                self.maybe_repropose(&mut out);
+                self.on_ancestors_fetched(blocks, &mut out);
                 out
             }
             Event::PayloadAvailable(id) => {
@@ -273,7 +292,7 @@ impl ConsensusCore {
                 let mut replay_anchors = std::collections::BTreeMap::new();
                 for block in &blocks {
                     let parent_anchor = if block.parent_qc.round.0 == 0 {
-                        Some(self.chain_anchor)
+                        self.tree.root().is_none().then_some(self.chain_anchor)
                     } else {
                         replay_anchors
                             .get(&block.parent_qc.block_id)
@@ -292,11 +311,38 @@ impl ConsensusCore {
                     }
                     replay_anchors.insert(block.id(), ChainAnchorV2::from_block(block));
                 }
-                for b in blocks {
-                    self.available.insert(b.id());
-                    self.tree.insert(b);
-                }
+                // The segment is certified history: each block connects through
+                // the same checks as a fetched block (the host has verified
+                // the certificates); a chain-determined failure stops the core.
                 let mut out = Vec::new();
+                let mut inserted = Vec::new();
+                for b in blocks {
+                    let id = b.id();
+                    self.available.insert(id);
+                    if self.tree.get(&id).is_some() || !self.tree.may_extend_root(&b) {
+                        continue;
+                    }
+                    match self.connect_check(&b, false) {
+                        Ok(()) => {}
+                        // Certified history: a check of local state or
+                        // configuration does not overrule it.
+                        Err(reason) if !reason.chain_determined() => {
+                            self.local_check_overrides += 1;
+                        }
+                        Err(reason) => {
+                            self.halt(b, reason);
+                            return out;
+                        }
+                    }
+                    self.tree.insert_connected(b, true);
+                    inserted.push(id);
+                }
+                for id in inserted {
+                    self.connect_from(id, &mut out);
+                    if self.halted.is_some() {
+                        return out;
+                    }
+                }
                 let _ = self.process_qc(&commit_qc, &mut out);
                 self.maybe_repropose(&mut out);
                 out
@@ -327,6 +373,7 @@ impl ConsensusCore {
         } else if !self.qc_verified(qc) {
             return false;
         }
+        self.tree.mark_certified(&qc.block_id);
 
         // Inspect a known certified block before allowing the certificate to
         // move any local safety state. Once an epoch transition is locked, a
@@ -496,6 +543,8 @@ impl ConsensusCore {
     pub(crate) fn advance_round(&mut self, target: Round, exit: RoundExit, out: &mut Vec<Command>) {
         if target > self.round {
             self.round = target;
+            // Uncertified pending proposals are kept while their round is.
+            self.tree.prune_uncertified_below(target);
             self.stale_answered.clear();
             self.stuck_in_round = false;
             if exit == RoundExit::Certified {
@@ -559,11 +608,16 @@ impl ConsensusCore {
         if prop.round < b.round {
             return out;
         }
+        // A proposal whose parent is not connected is admitted as a pending
+        // block (see `pending`): never voted, fetched by the fill path, and
+        // delivered again by the host once it connects.
+        if !self.tree.extends_connected(b) {
+            self.on_pending_proposal(prop, &sp.sig, &mut out);
+            return out;
+        }
 
         // P1. The leader of a round depends, under a skip-absent schedule, on
-        // the block the round's parent QC certifies; an unknown parent leaves it
-        // unknown and the proposal is dropped (the host's unknown-parent
-        // recovery applies).
+        // the block the round's parent QC certifies, which is connected here.
         let Some(leader) = self.proposal_signer(&prop) else {
             return out;
         };
@@ -594,42 +648,8 @@ impl ConsensusCore {
         }
 
         // P3 / P4. Round justification.
-        let consecutive = b.parent_qc.round.0 + 1 == prop.round.0;
-        let tc = if !reproposal && consecutive {
-            if prop.last_round_tc.is_some() {
-                return out;
-            }
-            None
-        } else {
-            let Some(tc) = prop.last_round_tc.as_ref() else {
-                return out;
-            };
-            if tc.epoch != self.epoch || tc.round.0 + 1 != prop.round.0 {
-                return out;
-            }
-            let extends = match &tc.high_extend {
-                // A fresh block on exactly the reported highest QC.
-                HighExtend::Qc(qc) => {
-                    !reproposal
-                        && b.parent_qc.round == qc.round
-                        && b.parent_qc.block_id == qc.block_id
-                }
-                // The reported highest tip, unchanged; or, with an NEC, a fresh
-                // block on that tip's parent QC.
-                HighExtend::Tip(high_tip) => {
-                    if reproposal {
-                        b.id() == high_tip.id()
-                    } else {
-                        matches!(tip.fresh.as_deref(), Some(FreshCert::Nec(_)))
-                            && b.parent_qc.round == high_tip.block.parent_qc.round
-                            && b.parent_qc.block_id == high_tip.block.parent_qc.block_id
-                    }
-                }
-            };
-            if !extends || !self.tc_verified(tc) {
-                return out;
-            }
-            Some(tc.clone())
+        let Some(tc) = self.round_justification(&prop) else {
+            return out;
         };
 
         // An authentic proposal from the round's leader: it is not absent.
@@ -662,9 +682,7 @@ impl ConsensusCore {
         // the round to this proposal's round.
         let b = b.clone();
         let tip = tip.clone();
-        if self.tree.get(&b.id()).is_none() {
-            self.tree.insert(b.clone());
-        }
+        let inserted = self.tree.insert_connected(b.clone(), false);
         // The host delivers a proposal only with its payload.
         self.available.insert(b.id());
         if !self.process_qc(&b.parent_qc, &mut out) {
@@ -672,6 +690,13 @@ impl ConsensusCore {
         }
         if let Some(tc) = &tc {
             self.process_tc(tc, &mut out);
+        }
+        // Pending blocks waiting for this one connect now.
+        if inserted {
+            self.connect_from(b.id(), &mut out);
+            if self.halted.is_some() {
+                return out;
+            }
         }
 
         // V5. Epoch-boundary gate: the adjacent child of a certified
@@ -1100,7 +1125,7 @@ impl ConsensusCore {
                 if tip.block.epoch != self.epoch || !self.tip_verified(tip) {
                     return false;
                 }
-                self.admit_tip(tip);
+                self.admit_tip(tip, out);
                 if !self.process_qc(&tip.block.parent_qc, out) {
                     return false;
                 }
@@ -1118,14 +1143,16 @@ impl ConsensusCore {
     /// Insert a verified tip's block into the tree when its parent is known and
     /// its header is valid against it (no clock: it may be re-proposed later),
     /// so a QC formed for it can commit its parent.
-    pub(crate) fn admit_tip(&mut self, tip: &Tip) {
-        if tip.block.epoch != self.epoch || self.tree.get(&tip.id()).is_some() {
+    pub(crate) fn admit_tip(&mut self, tip: &Tip, out: &mut Vec<Command>) {
+        if tip.block.epoch != self.epoch
+            || self.tree.get(&tip.id()).is_some()
+            || !self.tree.extends_connected(&tip.block)
+        {
             return;
         }
-        if let Some(parent) = self.parent_anchor(&tip.block) {
-            if validate_block_header_v2(&tip.block, parent, None).is_ok() {
-                self.tree.insert(tip.block.clone());
-            }
+        if self.connect_check(&tip.block, true).is_ok() {
+            self.tree.insert_connected(tip.block.clone(), false);
+            self.connect_from(tip.id(), out);
         }
     }
 

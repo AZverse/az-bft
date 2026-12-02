@@ -42,7 +42,9 @@ snapshot.
 A Host SHOULD durably keep every block it votes for, with its uncommitted
 ancestors and their bodies, before the vote leaves, until the block is
 finalized, and hand those blocks back with `restore_uncommitted_block` (parents
-first) between `restore_committed_tip` and `restore_safety_certificates`.
+first) between `restore_committed_tip` and `restore_safety_certificates`. A
+restored high-QC block whose parent was not restored is held pending and
+reconnected through the fill path.
 Otherwise, when every validator restarts, no validator may hold the blocks
 needed to extend the high QC or to re-propose a tip. Every certified block,
 and every tip that `f + 1` correct validators voted, is then restored by at
@@ -51,10 +53,18 @@ count as blocks whose payload the Host holds.
 
 ## Synchronization
 
+Missing ancestors of live blocks are fetched through the fill path: the core
+names the first missing block (`Fill`), the Host fetches it with its ancestors
+(`AncestorsFetched`), and the core connects and commits them through the
+normal rules. When the gap above the committed root exceeds the live fill
+limit, the core asks for committed synchronization instead (`FillTooFar`).
+
 `SyncApply` ingests an ordered block segment and a commit QC. A compatible Host
 must obtain all missing blocks and validate canonical decoding before delivery.
 The core rejects wrong-epoch, non-contiguous or uncertified input without
-partially accepting an invalid finality claim.
+partially accepting an invalid finality claim, and connects the segment
+through the same checks as fetched blocks. A certified block that fails them
+stops the core (`SafetyHalt`).
 
 A catching-up node must synchronize finalized consensus state before voting. It
 may execute the ordered backlog asynchronously, subject to the private chain's

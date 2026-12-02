@@ -11,7 +11,10 @@
 //! pure `Event -> Vec<Command>` transition.
 
 use crate::command::SafetySnapshot;
-use crate::{blocktree::BlockTree, pacemaker::Pacemaker};
+use crate::{
+    blocktree::{BlockTree, PendingClass, TreeLimits},
+    pacemaker::Pacemaker,
+};
 use azbft_crypto::domain::Domain;
 use azbft_safety::SafetyRules;
 use azbft_types::{Reconfig, *};
@@ -226,6 +229,16 @@ pub struct ConsensusCore {
     /// checks that it names the set its own execution derived; the core checks
     /// only the shape. `None` keeps operator authorization at every height.
     pub(crate) execution_reconfig_from: Option<u64>,
+    /// The fill path's last emitted step, so each step is emitted once.
+    pub(crate) last_fill: Option<crate::pending::FillOutcome>,
+    /// Blocks above the committed root the fill path fetches before handing
+    /// over to committed synchronization.
+    pub(crate) live_fill_limit: u64,
+    /// Set when a certified block failed validation; the core then handles no
+    /// further event.
+    pub(crate) halted: Option<Box<crate::command::SafetyHalt>>,
+    /// Certified blocks connected over a failed local-state check.
+    pub(crate) local_check_overrides: u64,
 }
 
 impl ConsensusCore {
@@ -284,6 +297,11 @@ impl ConsensusCore {
             .unwrap_or_default();
         let required_rank = restored.map_or(Rank::Qc(Round(0)), SafetySnapshot::rank);
         let signing_blocked = signing_blocked_for(&vset, me, signer.as_ref());
+        let mut tree = BlockTree::new();
+        tree.set_limits(TreeLimits {
+            max_uncertified: vset.len().saturating_mul(2).max(1),
+            ..TreeLimits::default()
+        });
         Self {
             me,
             epoch,
@@ -302,7 +320,7 @@ impl ConsensusCore {
             payload_requested: None,
             votes_below_lock: 0,
             available: BTreeSet::new(),
-            tree: BlockTree::new(),
+            tree,
             chain_anchor: ChainAnchorV2::default(),
             pacemaker: Pacemaker::new(base_timer),
             signer,
@@ -326,6 +344,10 @@ impl ConsensusCore {
             consumed_evidence: BTreeSet::new(),
             leader_mode: LeaderSchedule::default(),
             execution_reconfig_from: None,
+            last_fill: None,
+            live_fill_limit: crate::blocktree::LIVE_FILL_LIMIT,
+            halted: None,
+            local_check_overrides: 0,
         }
     }
 
@@ -373,14 +395,12 @@ impl ConsensusCore {
             .checked_add(1)
             .ok_or("durable tip recovery round overflow")?;
 
-        self.tree.insert(cert.block.clone());
-        self.available.insert(cert.block.id());
-        self.available.insert(cert.child.id());
-        let marked = self.tree.commit(cert.block.id());
-        if marked.len() != 1 || marked[0].id() != cert.block.id() {
+        if !self.tree.set_root(cert.block.clone()) {
             return Err("durable tip recovery requires a fresh block tree");
         }
-        self.tree.insert(cert.child.clone());
+        self.available.insert(cert.block.id());
+        self.available.insert(cert.child.id());
+        self.tree.insert_connected(cert.child.clone(), true);
         if cert.commit_qc.round >= self.high_qc.round {
             self.high_qc = cert.commit_qc.clone();
             self.high_qc_block = Some(cert.child.clone());
@@ -492,21 +512,29 @@ impl ConsensusCore {
         if self.tree.get(&block.id()).is_some() {
             return Ok(());
         }
-        let Some(parent) = self.parent_anchor(block) else {
+        if !self.tree.may_extend_root(block) {
+            return Err("restored block does not extend the durable tip");
+        }
+        if self.parent_anchor(block).is_none() {
             return Err("restored block extends an unknown parent");
-        };
-        if validate_block_header_v2(block, parent, None).is_err() {
-            return Err("restored block header is invalid");
         }
-        let parent_qc_ok = if block.parent_qc.round.0 == 0 {
-            block.parent_qc == QuorumCert::genesis()
-        } else {
-            self.qc_verified(&block.parent_qc)
-        };
-        if !parent_qc_ok {
-            return Err("restored block parent certificate does not verify");
+        // The same connect checks as every other path to "connected". This
+        // node voted for the block, so a check of local state or configuration
+        // that fails now (state it had then, not yet restored) does not refuse
+        // it; a chain-determined failure does.
+        match self.connect_check(block, true) {
+            Ok(()) => {}
+            Err(reason) if !reason.chain_determined() => {}
+            Err(crate::command::ConnectFault::Header(_)) => {
+                return Err("restored block header is invalid");
+            }
+            Err(crate::command::ConnectFault::ParentCertificate) => {
+                return Err("restored block parent certificate does not verify");
+            }
+            Err(_) => return Err("restored block fails the connect checks"),
         }
-        self.tree.insert(block.clone());
+        self.tree.mark_certified(&block.parent_qc.block_id);
+        self.tree.insert_connected(block.clone(), false);
         self.available.insert(block.id());
         Ok(())
     }
@@ -555,7 +583,15 @@ impl ConsensusCore {
                             if validate_block_header_v2(block, parent, None).is_err() {
                                 return Err("restored high-QC block header is invalid");
                             }
-                            self.tree.insert(block.clone());
+                            self.tree.insert_connected(block.clone(), true);
+                        } else if self.tree.may_extend_root(block) {
+                            // Its ancestry is fetched by the fill path.
+                            let _ = self.tree.insert_pending(
+                                block.clone(),
+                                PendingClass::Certified,
+                                Round(0),
+                                None,
+                            );
                         }
                     }
                     self.high_qc_block = Some(block.clone());
@@ -587,10 +623,11 @@ impl ConsensusCore {
     }
 
     /// The anchor of `block`'s parent: the epoch's chain anchor for a block on
-    /// the genesis QC, otherwise the parent block when it is in the tree.
+    /// the genesis QC while the epoch has committed nothing, otherwise the
+    /// parent block when it is connected.
     pub(crate) fn parent_anchor(&self, block: &Block) -> Option<ChainAnchorV2> {
         if block.parent_qc.round.0 == 0 {
-            Some(self.chain_anchor)
+            self.tree.root().is_none().then_some(self.chain_anchor)
         } else {
             self.tree
                 .get(&block.parent_qc.block_id)
@@ -623,11 +660,14 @@ impl ConsensusCore {
     /// Insert a block straight into the tree (test hook so a collector node
     /// can know the block its incoming votes certify without first replaying
     /// the proposal).
+    /// The block is inserted as connected whatever its parent; only tests
+    /// call this.
     pub fn tree_insert_for_test(&mut self, b: Block) {
-        self.tree.insert(b);
+        self.tree.insert_connected(b, false);
     }
 
-    /// Returns the block certified by the current high QC when it is present.
+    /// Returns the block certified by the current high QC when it is
+    /// connected.
     pub fn high_qc_block(&self) -> Option<Block> {
         self.tree.get(&self.high_qc.block_id).cloned()
     }
@@ -638,13 +678,10 @@ impl ConsensusCore {
         self.available.contains(id)
     }
 
-    /// Whether the current epoch's in-memory block tree contains `id`.
-    ///
-    /// This is deliberately a read-only driver boundary. A live proposal whose
-    /// non-genesis parent is absent must not enter the core: `process_qc` can
-    /// otherwise advance on the certified fragment and later derive a commit
-    /// from a second, disconnected fragment. Sync application remains the one
-    /// path allowed to populate a missing contiguous history in bulk.
+    /// Whether `id` is connected: the committed root, or a block whose every
+    /// ancestor up to the root is held and validated. A pending block (see
+    /// [`block_state`](Self::block_state)) is not; nothing votes, proposes on
+    /// or commits it until it connects.
     pub fn contains_block(&self, id: &Hash) -> bool {
         self.tree.get(id).is_some()
     }

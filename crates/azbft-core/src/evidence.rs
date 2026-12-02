@@ -1,5 +1,5 @@
 use azbft_crypto::domain::Domain;
-use azbft_types::evidence::EquivocationProof;
+use azbft_types::evidence::{EquivocationProof, TipEquivocation};
 use azbft_types::{
     operator_multisig_decode, reconfig_signing_bytes, reconfig_signing_bytes_jail, Hash,
     OperatorSet, Reconfig, ValidatorSet,
@@ -42,6 +42,33 @@ pub fn verify_equivocation_proof(chain: &Hash, p: &EquivocationProof, vset: &Val
         })
     };
     verifies(a, &p.vote_a.sig) && verifies(b, &p.vote_b.sig)
+}
+
+/// True iff `p` shows one member signing two different blocks for the same
+/// round: same author, epoch and round, different block ids in canonical
+/// order, and both author signatures valid under the author's identity key for
+/// the chain whose genesis hash is `chain`.
+pub fn verify_tip_equivocation(chain: &Hash, p: &TipEquivocation, vset: &ValidatorSet) -> bool {
+    let (a, b) = (&p.tip_a.block, &p.tip_b.block);
+    if a.author != b.author || a.epoch != b.epoch || a.round != b.round {
+        return false;
+    }
+    let (id_a, id_b) = (a.id(), b.id());
+    if id_a >= id_b {
+        return false;
+    }
+    let Some(pk) = vset.pubkey_of(&a.author) else {
+        return false;
+    };
+    let signed = |tip: &azbft_types::Tip, id: &Hash| {
+        azbft_crypto::keypair::verify(
+            Domain::Tip,
+            &azbft_types::tip_signing_bytes(chain, tip.block.epoch, id),
+            &tip.author_sig,
+            pk,
+        )
+    };
+    signed(&p.tip_a, &id_a) && signed(&p.tip_b, &id_b)
 }
 
 pub fn verify_removal_justified(chain: &Hash, current: &ValidatorSet, rc: &Reconfig) -> bool {

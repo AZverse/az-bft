@@ -23,6 +23,37 @@ pub enum DevnetFault {
         holders: Vec<usize>,
         endorse_anything: Vec<usize>,
     },
+    /// No proposal of a round in `rounds` reaches validator `node`. It learns
+    /// the certified chain from later proposals and fetches the missed blocks
+    /// through the fill path.
+    DropProposalTo {
+        node: usize,
+        rounds: std::ops::Range<u64>,
+    },
+    /// No consensus message of a round in `rounds` reaches validator `node`
+    /// or leaves it: a minority partition that heals afterwards.
+    Isolated {
+        node: usize,
+        rounds: std::ops::Range<u64>,
+    },
+    /// Every `every`-th proposal misses `victim`; the `byzantine` members
+    /// answer every proposal they see with `copies` blocks of their own on the
+    /// same parent certificate, so the victim, which lacks that parent, holds
+    /// them as pending blocks.
+    PendingFlood {
+        byzantine: Vec<usize>,
+        victim: usize,
+        every: u64,
+        copies: usize,
+    },
+    /// Every `every`-th proposal misses `victim`; the `byzantine` members
+    /// answer fill requests with unrequested, unlinked, oversized or empty
+    /// pages.
+    JunkAncestry {
+        byzantine: Vec<usize>,
+        victim: usize,
+        every: u64,
+    },
 }
 
 impl DevnetFault {
@@ -33,7 +64,33 @@ impl DevnetFault {
             DevnetFault::PartitionedProposals {
                 endorse_anything, ..
             } => endorse_anything.clone(),
+            DevnetFault::PendingFlood { byzantine, .. }
+            | DevnetFault::JunkAncestry { byzantine, .. } => byzantine.clone(),
             _ => Vec::new(),
+        }
+    }
+
+    /// Whether the proposal of `round` is kept from validator `target`.
+    pub(crate) fn drops_proposal(&self, round: u64, target: usize) -> bool {
+        match self {
+            DevnetFault::DropProposalTo { node, rounds } => {
+                *node == target && rounds.contains(&round)
+            }
+            DevnetFault::PendingFlood { victim, every, .. }
+            | DevnetFault::JunkAncestry { victim, every, .. } => {
+                *victim == target && *every > 0 && round.is_multiple_of(*every)
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether a message of `round` between `source` and `target` is lost.
+    pub(crate) fn isolates(&self, round: u64, source: usize, target: usize) -> bool {
+        match self {
+            DevnetFault::Isolated { node, rounds } => {
+                source != target && (*node == source || *node == target) && rounds.contains(&round)
+            }
+            _ => false,
         }
     }
 }

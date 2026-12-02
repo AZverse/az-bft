@@ -5,6 +5,34 @@ Semantic Versioning for source releases, including prerelease identifiers.
 
 ## [Unreleased]
 
+### Pending block tree and a single fill path
+
+- The block tree holds pending blocks whose ancestry is not held yet, beside
+  the committed root and the connected blocks. Only connected blocks are
+  voted, proposed on, re-proposed or committed; a commit prunes every block
+  that cannot descend from the new root.
+- A proposal on an unknown parent is admitted as a pending block after its
+  stateless checks, and its certificates are absorbed. Uncertified pending
+  blocks are limited to the current and next round and to one per
+  `(round, author)`; certified ones to the live fill limit (`LIVE_FILL_LIMIT`,
+  1024, `set_live_fill_limit`); all to 16 MiB.
+- New `ConsensusCore::fill_request`, `ancestor_page`, `block_state`,
+  `held_block`, `block_tree`, `root_height`, `safety_halt`; new
+  `Event::AncestorsFetched`; new commands `Fill`, `FillTooFar`, `Connected`,
+  `PeerFault`, `TipEquivocation` and `SafetyHalt`; new evidence type
+  `TipEquivocation` and `verify_tip_equivocation`.
+- A connect cascade validates each newly connected block against its parent
+  (header, author schedule, reconfiguration authorization, parent
+  certificate), then commits through the normal two-chain rule. A certified
+  block that fails stops the core with `SafetyHalt`. `SyncApply` segments
+  connect through the same checks.
+- Removed: `import_live_ancestors`, `live_ancestors`, `MAX_LIVE_ANCESTORS` and
+  `Event::AncestorsImported`. `contains_block` reports connected blocks only.
+- The deterministic devnet serves fills, holds and redelivers proposals of
+  pending blocks, falls back to committed synchronization, and gains
+  `DropProposalTo`, `Isolated`, `PendingFlood` and `JunkAncestry` faults and
+  `FillStats` in its report.
+
 ### Tail-fork resistance (wire format; requires a new genesis)
 
 The consensus rule set is now MonadBFT's: tips, re-proposals and

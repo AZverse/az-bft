@@ -1,8 +1,9 @@
 use crate::event::Duration;
 use azbft_safety::NoEndorseMark;
 use azbft_types::{
-    evidence::EquivocationProof, Block, CommitCert, ConsensusMessage, NodeId, QuorumCert, Rank,
-    Round, Tip,
+    evidence::{EquivocationProof, TipEquivocation},
+    Block, BlockHeaderV2Error, CommitCert, ConsensusMessage, Hash, NodeId, QuorumCert, Rank, Round,
+    Tip,
 };
 
 /// The payload of `Command::Commit`: a committed block and its linked
@@ -117,4 +118,106 @@ pub enum Command {
     /// Hosts are responsible for durable retention or forwarding; the
     /// deterministic devnet acknowledges this effect as a no-op.
     Equivocation(EquivocationProof),
+    /// Fetch the ancestors of a pending block (see [`FillRequest`]). Emitted
+    /// once per new target; the host retries from
+    /// [`ConsensusCore::fill_request`](crate::ConsensusCore::fill_request)
+    /// while it still names the target, and delivers what it obtains with
+    /// `Event::AncestorsFetched`.
+    Fill(FillRequest),
+    /// The missing ancestry is longer than the live fill limit (measured from
+    /// a certified block's height only), or the fill window is full: obtain
+    /// the committed history up to `height` through committed synchronization
+    /// instead. `certified` is false only for a full window whose target's
+    /// height is unknown (`height` is then 0).
+    FillTooFar {
+        target: Hash,
+        height: u64,
+        certified: bool,
+    },
+    /// Pending blocks became connected, ancestors first. A host holding the
+    /// full proposal of one of them delivers it again: the core votes it if
+    /// its round is still current.
+    Connected(Vec<Hash>),
+    /// The last `Event::AncestorsFetched` was malformed; the host attributes
+    /// it to the peer that sent it.
+    PeerFault(FillFault),
+    /// A member signed two different blocks for one round. Retain or forward
+    /// it like `Equivocation`.
+    TipEquivocation(Box<TipEquivocation>),
+    /// A block certified by a quorum failed validation against its parent. The
+    /// core has stopped: it handles no further event. The host keeps the
+    /// evidence, raises an alarm and stops.
+    SafetyHalt(Box<SafetyHalt>),
+}
+
+/// The first missing block on the path from the highest known certificate
+/// back to the committed root, and how many blocks to fetch from it down.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FillRequest {
+    /// The id of the first missing block; a verified certificate names it.
+    pub target: Hash,
+    /// Its height, when a held child gives it.
+    pub height_hint: Option<u64>,
+    /// How many blocks from `target` down its parent chain to fetch.
+    pub count: u16,
+}
+
+/// Why an `Event::AncestorsFetched` was refused in whole or in part.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FillFault {
+    /// The first block is not one the core asked for.
+    NotRequested,
+    /// A block is not the parent the previous block names.
+    Unlinked,
+    /// More blocks than a fill page may carry.
+    Oversized,
+}
+
+/// Why a block failed validation against its parent when it connected.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConnectFault {
+    /// The block is not of this core's epoch.
+    Epoch,
+    /// The block's round is not above its parent certificate's round.
+    Round,
+    /// The header does not follow the parent (height, time, version).
+    Header(BlockHeaderV2Error),
+    /// The block's author is not the leader of its round after its parent
+    /// under this core's leader schedule (host configuration).
+    Author,
+    /// The block's reconfiguration fails a check decided by the chain and the
+    /// genesis constants: members' proofs of possession, the operator
+    /// signature against the genesis operator set, or the evidence it carries.
+    Reconfig,
+    /// The block's reconfiguration is not authorized by this core's local
+    /// state or host configuration: the execution handover height, the jailed
+    /// set, or the consumed evidence.
+    ReconfigLocalState,
+    /// The block's parent certificate does not verify.
+    ParentCertificate,
+}
+
+impl ConnectFault {
+    /// Whether the failed check is decided by the chain and the genesis
+    /// constants alone (epoch, round, header, parent certificate, the
+    /// chain-determined reconfiguration checks). Only such a failure on a
+    /// certified block stops the core. The others depend on local state or
+    /// host configuration, which a lagging or restarted node may not have
+    /// yet: there a certified block is authoritative and connects.
+    pub fn chain_determined(&self) -> bool {
+        !matches!(
+            self,
+            ConnectFault::Author | ConnectFault::ReconfigLocalState
+        )
+    }
+}
+
+/// Evidence that a quorum certified a block that is invalid against its
+/// parent: the block, a certificate naming it when the core holds one, and the
+/// failed check.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SafetyHalt {
+    pub block: Block,
+    pub certificate: Option<QuorumCert>,
+    pub reason: ConnectFault,
 }

@@ -1721,167 +1721,6 @@ fn qc_over(block_id: Hash, round: Round, kps: &[Kp]) -> QuorumCert {
 }
 
 #[test]
-fn live_ancestry_is_authenticated_atomic_and_does_not_advance_consensus() {
-    let (keys, vset) = validators();
-    let mut core = core_as(&vset, 0);
-    let first = Block {
-        header_version: BLOCK_HEADER_VERSION_V2,
-        height: 1,
-        timestamp_ms: 1,
-        epoch: 0,
-        round: Round(1),
-        parent_qc: QuorumCert::genesis(),
-        payload_hash: blake3_id(&b"ancestor-one".to_vec()),
-        author: vset.leader(Round(1)),
-        reconfig: None,
-    };
-    let second = Block {
-        height: 2,
-        timestamp_ms: 2,
-        round: Round(2),
-        parent_qc: qc_over(first.id(), first.round, &keys),
-        author: vset.leader(Round(2)),
-        ..first.clone()
-    };
-    let certificate = qc_over(second.id(), second.round, &keys);
-    let before_round = core.round();
-    let before_qc = core.high_qc().clone();
-    let before_safety = core.safety_snapshot();
-    let mut invalid = certificate.clone();
-    invalid.agg = QuorumCert::genesis().agg;
-    assert!(core
-        .import_live_ancestors(&[first.clone(), second.clone()], &invalid)
-        .is_err());
-    assert!(
-        !core.contains_block(&first.id()),
-        "failed import must be atomic"
-    );
-    assert!(core
-        .import_live_ancestors(std::slice::from_ref(&second), &certificate)
-        .is_err());
-    assert!(core.import_live_ancestors(&[], &certificate).is_err());
-    assert!(core
-        .import_live_ancestors(&vec![first.clone(); 65], &certificate)
-        .is_err());
-    let mut oversized = vec![first.clone()];
-    for round in 2..=65 {
-        let parent = oversized.last().unwrap();
-        oversized.push(Block {
-            height: round,
-            timestamp_ms: round,
-            round: Round(round),
-            parent_qc: qc_over(parent.id(), parent.round, &keys),
-            author: vset.leader(Round(round)),
-            ..first.clone()
-        });
-    }
-    let oversized_qc = qc_over(oversized.last().unwrap().id(), Round(65), &keys);
-    assert!(core
-        .import_live_ancestors(&oversized, &oversized_qc)
-        .is_err());
-    let mut wrong_height = second.clone();
-    wrong_height.height += 1;
-    let signed_wrong_height = qc_over(wrong_height.id(), wrong_height.round, &keys);
-    assert!(core
-        .import_live_ancestors(&[first.clone(), wrong_height], &signed_wrong_height)
-        .is_err());
-    let mut wrong_round = second.clone();
-    wrong_round.round = first.round;
-    wrong_round.author = first.author;
-    let signed_wrong_round = qc_over(wrong_round.id(), wrong_round.round, &keys);
-    assert!(core
-        .import_live_ancestors(&[first.clone(), wrong_round], &signed_wrong_round)
-        .is_err());
-    assert!(!core.contains_block(&first.id()));
-    core.import_live_ancestors(&[first.clone(), second.clone()], &certificate)
-        .unwrap();
-    assert!(core.contains_block(&first.id()));
-    assert!(core.contains_block(&second.id()));
-    assert_eq!(core.round(), before_round);
-    assert_eq!(core.high_qc(), &before_qc);
-    assert_eq!(core.safety_snapshot(), before_safety);
-    assert_eq!(core.tree.last_committed_round(), 0);
-    assert_eq!(
-        core.live_ancestors(second.id(), 2),
-        vec![first.clone(), second.clone()]
-    );
-    assert_eq!(core.live_ancestors(second.id(), 1), vec![second.clone()]);
-    let mut bad_anchor = second.clone();
-    bad_anchor.parent_qc.agg = QuorumCert::genesis().agg;
-    let bad_anchor_id = bad_anchor.id();
-    let signed_bad_anchor = qc_over(bad_anchor_id, bad_anchor.round, &keys);
-    assert!(core
-        .import_live_ancestors(&[bad_anchor], &signed_bad_anchor)
-        .is_err());
-    assert!(!core.contains_block(&bad_anchor_id));
-    // A parent certificate below its block's own round is refused.
-    let mut wrong_anchor_round = second.clone();
-    wrong_anchor_round.height = 3;
-    wrong_anchor_round.timestamp_ms = 3;
-    wrong_anchor_round.round = Round(4);
-    wrong_anchor_round.author = vset.leader(Round(4));
-    wrong_anchor_round.parent_qc = qc_over(second.id(), Round(1), &keys);
-    let wrong_anchor_id = wrong_anchor_round.id();
-    let signed_wrong_anchor = qc_over(wrong_anchor_id, Round(4), &keys);
-    assert!(core
-        .import_live_ancestors(&[wrong_anchor_round], &signed_wrong_anchor)
-        .is_err());
-    assert!(!core.contains_block(&wrong_anchor_id));
-    // A parent certified above its own round (re-proposed) is accepted.
-    let mut reproposed_anchor = second.clone();
-    reproposed_anchor.round = Round(4);
-    reproposed_anchor.author = vset.leader(Round(4));
-    reproposed_anchor.parent_qc = qc_over(first.id(), Round(2), &keys);
-    reproposed_anchor.payload_hash = blake3_id(&b"over-a-reproposal".to_vec());
-    let reproposed_anchor_id = reproposed_anchor.id();
-    let signed_reproposed = qc_over(reproposed_anchor_id, Round(5), &keys);
-    core.import_live_ancestors(&[reproposed_anchor], &signed_reproposed)
-        .expect("a block re-proposed and certified in a later round");
-    assert!(core.contains_block(&reproposed_anchor_id));
-    core.import_live_ancestors(&[first.clone(), second.clone()], &certificate)
-        .unwrap();
-    assert_eq!(core.tree.last_committed_round(), 0);
-    let mut committed = Vec::new();
-    assert!(core.process_qc(&certificate, &mut committed));
-    let commit = committed
-        .iter()
-        .find_map(|command| match command {
-            Command::Commit(entry) => Some(entry),
-            _ => None,
-        })
-        .expect("normal QC processing commits the certified parent");
-    assert_eq!(commit.block.id(), first.id());
-    assert!(core
-        .import_live_ancestors(&[first.clone(), second.clone()], &certificate)
-        .is_err());
-    core.import_live_ancestors(std::slice::from_ref(&second), &certificate)
-        .unwrap();
-    let mut repeated = Vec::new();
-    assert!(core.process_qc(&certificate, &mut repeated));
-    assert!(!repeated
-        .iter()
-        .any(|command| matches!(command, Command::Commit(_))));
-    let mut restored = core_as(&vset, 0).with_chain_anchor(ChainAnchorV2::from_block(&first));
-    restored
-        .restore_committed_tip(&CommitCert {
-            block: first,
-            child: second.clone(),
-            commit_qc: certificate.clone(),
-        })
-        .unwrap();
-    let restored_safety = restored.safety_snapshot();
-    restored
-        .import_live_ancestors(std::slice::from_ref(&second), &certificate)
-        .unwrap();
-    assert_eq!(restored.safety_snapshot(), restored_safety);
-    let mut after_restart = Vec::new();
-    assert!(restored.process_qc(&certificate, &mut after_restart));
-    assert!(!after_restart
-        .iter()
-        .any(|command| matches!(command, Command::Commit(_))));
-}
-
-#[test]
 fn sync_apply_ingests_and_commits_tip() {
     let (kps, vset) = validators();
     let mut core = core_as(&vset, 0);
@@ -4082,10 +3921,33 @@ fn skip_leader_collects_the_votes_and_builds_the_round() {
     assert_eq!(leader.current_leader(), Some(skip));
 }
 
-/// Ancestry import checks each author against the parent it extends: the
+/// Deliver a QC naming the last block of `chain`, then the chain itself as a
+/// fetched page (child first). `Err` is the reason the core halted on;
+/// `Ok(true)` says a certified block connected although its author failed this
+/// core's (configured) leader schedule: a local check, which the quorum that
+/// certified the block overrules.
+fn fill_from(
+    core: &mut ConsensusCore,
+    qc: &QuorumCert,
+    chain: &[Block],
+) -> Result<bool, crate::command::ConnectFault> {
+    let mut out = Vec::new();
+    assert!(core.process_qc(qc, &mut out));
+    let before = core.local_check_overrides();
+    let blocks = chain.iter().rev().cloned().collect();
+    let out = core.handle(Event::AncestorsFetched { blocks }, 0);
+    if let Some(halt) = core.safety_halt() {
+        return Err(halt.reason);
+    }
+    let last = chain.last().expect("a chain").id();
+    assert!(core.contains_block(&last), "{out:?}");
+    Ok(core.local_check_overrides() > before)
+}
+
+/// The connect cascade checks each author against the parent it extends: the
 /// third block's liveness QC is the second block's parent QC.
 #[test]
-fn ancestry_import_checks_skip_absent_authors() {
+fn fill_checks_skip_absent_authors() {
     let (kps, vset) = validators();
     let absent = vset.leader(Round(3));
     let skip = vset.leader(Round(4));
@@ -4096,10 +3958,10 @@ fn ancestry_import_checks_skip_absent_authors() {
         core.set_leader_mode(LeaderSchedule::RoundRobinSkipAbsent);
         let b3 = round3_block(&kps, &b2, author, absent);
         let target = qc_by(b3.id(), Round(3), &present);
-        core.import_live_ancestors(&[b1.clone(), b2.clone(), b3], &target)
+        fill_from(&mut core, &target, &[b1.clone(), b2.clone(), b3])
     };
-    assert_eq!(import(absent), Err("invalid ancestry author"));
-    assert_eq!(import(skip), Ok(()));
+    assert_eq!(import(absent), Ok(true));
+    assert_eq!(import(skip), Ok(false));
 }
 
 /// blockchain#174, as a live chain reaches it: b2's parent QC lacks `absent`, the base
@@ -4204,11 +4066,11 @@ fn parent_present_routes_the_vote_to_the_parent_author() {
     assert!(earlier.contains(&skip), "{earlier:?}");
 }
 
-/// Ancestry import checks each author against its parent's author too: under a `*Parent`
-/// schedule b4 by the late author is the valid ancestry and by the next member it is not;
-/// the earlier schedule decides the other way round.
+/// The connect cascade checks each author against its parent's author too: under a
+/// `*Parent` schedule b4 by the late author is the valid ancestry and by the next member it
+/// is not; the earlier schedule decides the other way round.
 #[test]
-fn parent_present_ancestry_import_accepts_the_parent_author() {
+fn parent_present_fill_accepts_the_parent_author() {
     let (kps, vset) = validators();
     let (b1, b2, b3, late, skip) = chain_with_a_late_author(&kps, &vset);
     let signers: Vec<&Kp> = kps.iter().collect();
@@ -4217,27 +4079,31 @@ fn parent_present_ancestry_import_accepts_the_parent_author() {
         core.set_leader_mode(mode);
         let b4 = round4_block(&kps, &b3, author);
         let target = qc_by(b4.id(), Round(4), &signers);
-        core.import_live_ancestors(&[b1.clone(), b2.clone(), b3.clone(), b4], &target)
+        fill_from(
+            &mut core,
+            &target,
+            &[b1.clone(), b2.clone(), b3.clone(), b4],
+        )
     };
     assert_eq!(
         import(LeaderSchedule::RoundRobinSkipAbsentParent, late),
-        Ok(())
+        Ok(false)
     );
     assert_eq!(
         import(LeaderSchedule::RoundRobinSkipAbsentParent, skip),
-        Err("invalid ancestry author")
+        Ok(true)
     );
+    assert_eq!(import(LeaderSchedule::RoundRobinSkipAbsent, late), Ok(true));
     assert_eq!(
-        import(LeaderSchedule::RoundRobinSkipAbsent, late),
-        Err("invalid ancestry author")
+        import(LeaderSchedule::RoundRobinSkipAbsent, skip),
+        Ok(false)
     );
-    assert_eq!(import(LeaderSchedule::RoundRobinSkipAbsent, skip), Ok(()));
 }
 
-/// The first imported block's parent is the anchor already in the tree: its author counts
-/// as present too.
+/// The first fetched block's parent is already connected: its author counts as present
+/// too.
 #[test]
-fn parent_present_ancestry_import_counts_the_anchor_author() {
+fn parent_present_fill_counts_the_anchor_author() {
     let (kps, vset) = validators();
     let (b1, b2, b3, late, skip) = chain_with_a_late_author(&kps, &vset);
     let signers: Vec<&Kp> = kps.iter().collect();
@@ -4249,17 +4115,20 @@ fn parent_present_ancestry_import_counts_the_anchor_author() {
         core.tree_insert_for_test(b3.clone());
         let b4 = round4_block(&kps, &b3, author);
         let target = qc_by(b4.id(), Round(4), &signers);
-        core.import_live_ancestors(&[b4], &target)
+        fill_from(&mut core, &target, &[b4])
     };
     assert_eq!(
         import(LeaderSchedule::RoundRobinSkipAbsentParent, late),
-        Ok(())
+        Ok(false)
     );
     assert_eq!(
         import(LeaderSchedule::RoundRobinSkipAbsentParent, skip),
-        Err("invalid ancestry author")
+        Ok(true)
     );
-    assert_eq!(import(LeaderSchedule::RoundRobinSkipAbsent, skip), Ok(()));
+    assert_eq!(
+        import(LeaderSchedule::RoundRobinSkipAbsent, skip),
+        Ok(false)
+    );
 }
 
 /// The chain B1 <- B2 <- B3 with QCs over each (QC3 commits B2), and a
@@ -4608,12 +4477,17 @@ fn honest_timeouts_keep_a_committed_block_on_every_timeout_certified_chain() {
 
 /// The lock is a monitor, not a gate: a proposal whose parent is below the
 /// monitored two-chain lock is still voted when it is valid, and counted.
+/// B3 is certified in round 4 (a re-proposal), which raises the lock to
+/// QC2's round without committing B2, so the proposal still extends the
+/// committed root (a block conflicting with the root is never connected).
 #[test]
 fn a_valid_vote_below_the_monitored_lock_is_cast_and_counted() {
     let p = committed_prefix();
     let mut replica = committed_prefix().replica;
     let mut out = Vec::new();
-    assert!(replica.process_qc(&p.qc3, &mut out));
+    let late_qc3 = qc_over(p.qc3.block_id, Round(4), &p.kps);
+    assert!(replica.process_qc(&late_qc3, &mut out));
+    assert!(!out.iter().any(|c| matches!(c, Command::Commit(_))));
     assert_eq!(replica.safety.preferred_round, Round(2));
     // A TC for round 4 that reports QC1 as the highest extension (a valid
     // certificate formed without the holders of QC2/QC3).
@@ -4899,15 +4773,22 @@ fn consensus_event(message: ConsensusMessage) -> Event {
 /// Deliver every message among `cores` (self-delivery included) and answer
 /// payload requests, until no message is left or a bounded number of events
 /// has been handled (a live cluster keeps producing rounds).
-fn pump(cores: &mut [ConsensusCore], initial: Vec<(usize, Vec<Command>)>, now: LogicalTime) {
+/// Returns the blocks the first core committed, ancestors first.
+fn pump(
+    cores: &mut [ConsensusCore],
+    initial: Vec<(usize, Vec<Command>)>,
+    now: LogicalTime,
+) -> Vec<Block> {
     let index_of = |cores: &[ConsensusCore], id: NodeId| cores.iter().position(|c| c.me() == id);
     let mut queue: std::collections::VecDeque<(usize, Event)> = Default::default();
-    let route = |cores: &mut [ConsensusCore],
-                 queue: &mut std::collections::VecDeque<(usize, Event)>,
-                 from: usize,
-                 cmds: Vec<Command>| {
+    let mut committed = Vec::new();
+    let mut route = |cores: &mut [ConsensusCore],
+                     queue: &mut std::collections::VecDeque<(usize, Event)>,
+                     from: usize,
+                     cmds: Vec<Command>| {
         for command in cmds {
             match command {
+                Command::Commit(cb) if from == 0 => committed.push(cb.block),
                 Command::Broadcast(m) => {
                     for to in 0..cores.len() {
                         queue.push_back((to, consensus_event(m.clone())));
@@ -4940,18 +4821,19 @@ fn pump(cores: &mut [ConsensusCore], initial: Vec<(usize, Vec<Command>)>, now: L
     while let Some((to, event)) = queue.pop_front() {
         events += 1;
         if events > 400 {
-            return;
+            break;
         }
         let out = cores[to].handle(event, now);
         route(cores, &mut queue, to, out);
     }
+    committed
 }
 
 /// Every validator persisted `last_voted_round = 5` and a high QC QC4 (over
 /// B4, which extends QC2 through a timeout certificate for round 3); QC5 never
 /// formed and QC4 existed only in memory. The durable tip is B1, committed by
 /// QC2. All four validators restart at once.
-fn whole_cluster_restart(restore_certificates: bool) -> (Vec<ConsensusCore>, Hash) {
+fn whole_cluster_restart(restore_certificates: bool) -> (Vec<ConsensusCore>, Hash, Vec<Block>) {
     let (kps, vset) = validators();
     let mk = |round: u64, height: u64, parent_qc: QuorumCert, tag: &[u8]| Block {
         header_version: BLOCK_HEADER_VERSION_V2,
@@ -4993,35 +4875,39 @@ fn whole_cluster_restart(restore_certificates: bool) -> (Vec<ConsensusCore>, Has
         .collect();
     let now = 100;
     let started: Vec<_> = (0..4).map(|i| (i, cores[i].start())).collect();
-    pump(&mut cores, started, now);
+    let mut committed = pump(&mut cores, started, now);
     let round = cores[0].round();
     let timed_out: Vec<_> = (0..4)
         .map(|i| (i, cores[i].handle(Event::LocalTimeout(round), now)))
         .collect();
-    pump(&mut cores, timed_out, now);
-    (cores, b4.id())
+    committed.extend(pump(&mut cores, timed_out, now));
+    (cores, b4.id(), committed)
 }
 
 /// The first block above `round` on the chain of the highest QC any core
-/// holds: walk back from that QC's block to the block whose parent is at or
-/// below `round`.
-fn first_certified_above(cores: &[ConsensusCore], round: Round) -> Option<Block> {
+/// holds (its committed prefix, which the tree prunes, included): the block
+/// above `round` whose parent is at or below it.
+fn first_certified_above(
+    cores: &[ConsensusCore],
+    committed: &[Block],
+    round: Round,
+) -> Option<Block> {
     let core = cores.iter().max_by_key(|c| c.high_qc().round)?;
-    let mut block = core.high_qc_block()?;
-    if block.round <= round {
-        return None;
+    let mut chain = vec![core.high_qc_block()?];
+    while let Some(parent) = core.tree.get(&chain.last()?.parent_qc.block_id) {
+        chain.push(parent.clone());
     }
-    while block.parent_qc.round > round {
-        block = core.tree.get(&block.parent_qc.block_id)?.clone();
-    }
-    Some(block)
+    chain.extend(committed.iter().rev().cloned());
+    chain
+        .into_iter()
+        .find(|block| block.round > round && block.parent_qc.round <= round)
 }
 
 #[test]
 fn a_whole_cluster_restart_resumes_from_the_persisted_high_qc() {
-    let (cores, b4) = whole_cluster_restart(true);
-    let extended =
-        first_certified_above(&cores, Round(4)).expect("a block extending QC4 is certified");
+    let (cores, b4, committed) = whole_cluster_restart(true);
+    let extended = first_certified_above(&cores, &committed, Round(4))
+        .expect("a block extending QC4 is certified");
     assert_eq!(
         extended.parent_qc.block_id, b4,
         "it extends the persisted high QC's block"
@@ -5034,9 +4920,9 @@ fn a_whole_cluster_restart_resumes_from_the_persisted_high_qc() {
 /// without its certificate therefore signs nothing and persists nothing.
 #[test]
 fn without_the_persisted_certificates_a_restarted_validator_signs_nothing() {
-    let (cores, _) = whole_cluster_restart(false);
+    let (cores, _, committed) = whole_cluster_restart(false);
     assert!(cores.iter().all(|c| c.certificates_missing()));
-    assert!(first_certified_above(&cores, Round(4)).is_none());
+    assert!(first_certified_above(&cores, &committed, Round(4)).is_none());
     assert!(cores.iter().all(|c| c.high_qc().round == Round(2)));
 }
 
@@ -5505,5 +5391,6 @@ fn a_verified_qc_for_an_unknown_block_becomes_the_high_qc() {
     assert_eq!(core.round(), Round(6));
 }
 
+mod fill;
 mod tail_fork;
 mod tail_fork_rules;

@@ -15,7 +15,8 @@ reproducible consensus demonstrations.
   checkpoint data structures.
 - Deterministic safety, pacemaker, commit, recovery, and reconfiguration state
   transitions, with tail-fork resistance (tips, re-proposals and
-  no-endorsement certificates).
+  no-endorsement certificates), and a bounded pending block tree whose missing
+  ancestry is fetched through a single fill path.
 - secp256k1 identity-key signatures for proposals.
 - BLS12-381 vote-key signatures for votes and timeouts, and BLS aggregate
   certificates (QCs, TCs, application-hash certificates) over signer bitmaps,
