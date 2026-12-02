@@ -5662,3 +5662,24 @@ fn execution_derived_leader_drops_a_staged_operator_reconfig() {
         assert_eq!(carried, Some(proposed), "{authority:?}");
     }
 }
+
+/// Execution-derived: the host's execution set is staged and proposed from
+/// genesis, with no handover height set.
+#[test]
+fn execution_derived_proposes_the_execution_set_from_genesis() {
+    let (kps, vset) = validators();
+    let leader1 = vset.leader(Round(1));
+    let leader_idx = kps.iter().position(|k| k.node_id() == leader1).unwrap();
+    let next = execution_next_set(&kps);
+    let mut core = default_core_as(&vset, leader_idx);
+    let _ = core.handle(Event::RequestExecutionReconfig(next.clone()), 0);
+    let _ = core.start();
+    let out = handle_payload_ready(&mut core, Round(1), b"p".to_vec(), 0);
+    let carried = out.iter().find_map(|c| match c {
+        Command::Broadcast(ConsensusMessage::Proposal(sp)) => {
+            Some(sp.inner.tip.block.reconfig.clone())
+        }
+        _ => None,
+    });
+    assert_eq!(carried, Some(Some(execution_reconfig(next))));
+}
