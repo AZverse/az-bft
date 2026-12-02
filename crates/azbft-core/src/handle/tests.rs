@@ -2800,6 +2800,7 @@ fn consumed_evidence_reuse_removal_not_voted() {
 /// consumed (the commit-apply record). Drives a real `SyncApply` commit (same
 /// shape as `commit_commands_carry_linked_certs`) so the `process_qc`
 /// commit-apply path runs. Positive control: the key is absent before, present after.
+#[cfg(feature = "operator-reconfig")]
 #[test]
 fn committed_reconfig_records_consumed_evidence() {
     let (kps, vset) = validators();
@@ -3653,6 +3654,7 @@ fn late_operator_request_cannot_replace_the_certified_lock() {
 /// tell the old behaviour from the new one. Rather than restore an assertion
 /// that is now false, this pins the new one. See the argument at the
 /// narrowing for why the skipped effects are never lost on the active path.
+#[cfg(feature = "operator-reconfig")]
 #[test]
 fn synced_deep_ancestor_reconfig_applies_no_effects() {
     let (kps, vset) = validators();

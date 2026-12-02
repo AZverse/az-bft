@@ -14,9 +14,8 @@ use crate::command::SafetySnapshot;
 use crate::{
     blocktree::{BlockTree, PendingClass, TreeLimits},
     pacemaker::Pacemaker,
+    reconfig::ReconfigAuthority,
 };
-use crate::reconfig::ReconfigAuthority;
-use crate::{blocktree::BlockTree, pacemaker::Pacemaker};
 use azbft_crypto::domain::Domain;
 use azbft_safety::SafetyRules;
 use azbft_types::{Reconfig, *};

@@ -1032,7 +1032,11 @@ fn an_epoch_change_through_a_reproposed_reconfiguration_verifies() {
             .collect(),
     );
     let mut r2 = f.b2.clone();
-    r2.reconfig = Some(boundary_reconfig(next));
+    r2.reconfig = Some(if cfg!(feature = "operator-reconfig") {
+        boundary_reconfig(next)
+    } else {
+        super::execution_reconfig(next)
+    });
     // Proposed in round 2, re-proposed and certified in round 3.
     let qc3 = qc_over(r2.id(), Round(3), &f.kps);
     let child = block(&f.vset, 4, 3, qc3.clone(), b"child");

@@ -469,14 +469,28 @@ impl ConsensusCore {
     /// configuration: an execution-shaped reconfiguration while the handover
     /// is unknown, an operator one past a known handover that is not the
     /// locked retry, returning members jailed until at most this epoch, and
-    /// unconsumed evidence. The locked-transition and epoch-ending rules are
-    /// vote rules and are not re-checked here.
+    /// unconsumed evidence. The locked-transition and epoch-ending rules, and
+    /// the rule that a validator votes only the execution set its own host
+    /// staged, are vote rules and are not re-checked here.
+    ///
+    /// Under [`ReconfigAuthority::ExecutionDerived`](crate::ReconfigAuthority::ExecutionDerived),
+    /// a chain constant, execution owns every height from genesis: an
+    /// execution-shaped reconfiguration passes, and an operator, evidence or
+    /// jail one is invalid on the chain's own terms (chain-determined).
     fn reconfig_check(&self, block: &Block) -> Result<(), ConnectFault> {
         let Some(rc) = &block.reconfig else {
             return Ok(());
         };
         if !azbft_crypto::aggregator::verify_vset_pops(&rc.next_set) {
             return Err(ConnectFault::Reconfig);
+        }
+        if !self.reconfig_authority.is_operator() {
+            // Execution-derived: the handover is genesis, known to every node.
+            return if crate::reconfig::is_execution_reconfig(rc) {
+                Ok(())
+            } else {
+                Err(ConnectFault::Reconfig)
+            };
         }
         if crate::reconfig::is_execution_reconfig(rc) {
             // Its admissibility is the handover height, which the host learns
