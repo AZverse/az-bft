@@ -237,6 +237,8 @@ pub struct ConsensusCore {
     /// Set when a certified block failed validation; the core then handles no
     /// further event.
     pub(crate) halted: Option<Box<crate::command::SafetyHalt>>,
+    /// Certified blocks connected over a failed local-state check.
+    pub(crate) local_check_overrides: u64,
 }
 
 impl ConsensusCore {
@@ -345,6 +347,7 @@ impl ConsensusCore {
             last_fill: None,
             live_fill_limit: crate::blocktree::LIVE_FILL_LIMIT,
             halted: None,
+            local_check_overrides: 0,
         }
     }
 
@@ -512,19 +515,23 @@ impl ConsensusCore {
         if !self.tree.may_extend_root(block) {
             return Err("restored block does not extend the durable tip");
         }
-        let Some(parent) = self.parent_anchor(block) else {
+        if self.parent_anchor(block).is_none() {
             return Err("restored block extends an unknown parent");
-        };
-        if validate_block_header_v2(block, parent, None).is_err() {
-            return Err("restored block header is invalid");
         }
-        let parent_qc_ok = if block.parent_qc.round.0 == 0 {
-            block.parent_qc == QuorumCert::genesis()
-        } else {
-            self.qc_verified(&block.parent_qc)
-        };
-        if !parent_qc_ok {
-            return Err("restored block parent certificate does not verify");
+        // The same connect checks as every other path to "connected". This
+        // node voted for the block, so a check of local state or configuration
+        // that fails now (state it had then, not yet restored) does not refuse
+        // it; a chain-determined failure does.
+        match self.connect_check(block, true) {
+            Ok(()) => {}
+            Err(reason) if !reason.chain_determined() => {}
+            Err(crate::command::ConnectFault::Header(_)) => {
+                return Err("restored block header is invalid");
+            }
+            Err(crate::command::ConnectFault::ParentCertificate) => {
+                return Err("restored block parent certificate does not verify");
+            }
+            Err(_) => return Err("restored block fails the connect checks"),
         }
         self.tree.mark_certified(&block.parent_qc.block_id);
         self.tree.insert_connected(block.clone(), false);

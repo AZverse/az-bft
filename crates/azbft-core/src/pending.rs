@@ -14,9 +14,12 @@
 //! just connected against that parent, then absorbs its parent certificate,
 //! which commits through the normal two-chain rule.
 //!
-//! A certified block that fails that validation means a quorum certified an
-//! invalid block. The core stops with [`Command::SafetyHalt`]. An uncertified
-//! block that fails it is dropped.
+//! A certified block that fails a chain-determined check means a quorum
+//! certified an invalid block: the core stops with [`Command::SafetyHalt`].
+//! One that fails only a check of local state or host configuration (leader
+//! mode, execution handover, jailed set, consumed evidence) connects, since
+//! the quorum decides; see [`ConnectFault::chain_determined`]. An uncertified
+//! block that fails any check is dropped.
 
 use crate::blocktree::{AdmitError, PendingClass, Walk, MAX_FILL_PAGE};
 use crate::command::{Command, ConnectFault, FillFault, FillRequest, SafetyHalt};
@@ -377,18 +380,26 @@ impl ConsensusCore {
                 let Some(block) = self.tree.get_any(&child).cloned() else {
                     continue;
                 };
+                let certified = self.tree.is_certified(&child);
                 match self.connect_check(&block, true) {
-                    Ok(()) => {
-                        self.tree.connect(&child);
-                        queue.push_back(child);
-                        connected.push(block);
+                    Ok(()) => {}
+                    // A certified block failing a check of local state or
+                    // configuration: the quorum that certified it decides.
+                    Err(reason) if certified && !reason.chain_determined() => {
+                        self.local_check_overrides += 1;
                     }
-                    Err(reason) if self.tree.is_certified(&child) => {
+                    Err(reason) if certified => {
                         self.halt(block, reason);
                         return;
                     }
-                    Err(_) => self.tree.remove_pending_subtree(&child),
+                    Err(_) => {
+                        self.tree.remove_pending_subtree(&child);
+                        continue;
+                    }
                 }
+                self.tree.connect(&child);
+                queue.push_back(child);
+                connected.push(block);
             }
         }
         if connected.is_empty() {
@@ -419,11 +430,14 @@ impl ConsensusCore {
         )
     }
 
-    /// The deterministic checks a block passes against its connected parent
-    /// before it connects: epoch, round, header, author schedule, the
-    /// stateless reconfiguration authorization, and (when asked) the parent
-    /// certificate. They are a function of the chain alone, so a failure on a
-    /// certified block is never a local disagreement.
+    /// The checks a block passes against its connected parent before it
+    /// connects: epoch, round, header, author schedule, reconfiguration
+    /// authorization, and (when asked) the parent certificate. Most are a
+    /// function of the chain and the genesis constants alone; the author
+    /// schedule (leader mode) and part of the reconfiguration authorization
+    /// (execution handover, jailed set, consumed evidence) depend on local
+    /// state or host configuration, and their failures say so
+    /// ([`ConnectFault::chain_determined`]).
     pub(crate) fn connect_check(
         &mut self,
         block: &Block,
@@ -445,30 +459,30 @@ impl ConsensusCore {
         if self.leader_after_parent(block.round, &block.parent_qc) != Some(block.author) {
             return Err(ConnectFault::Author);
         }
-        if !self.reconfig_authorized(block) {
-            return Err(ConnectFault::Reconfig);
-        }
-        Ok(())
+        self.reconfig_check(block)
     }
 
-    /// The chain-determined part of reconfiguration admissibility: execution
-    /// shape from the handover height, or operator / evidence authorization
-    /// with members' proofs of possession, unconsumed evidence, and returning
-    /// members jailed until at most this epoch. The locked-transition and
-    /// epoch-ending rules are vote rules and are not re-checked here.
-    fn reconfig_authorized(&self, block: &Block) -> bool {
+    /// Reconfiguration admissibility. Chain-determined: members' proofs of
+    /// possession, and operator or evidence authorization against the genesis
+    /// operator set and this epoch's set. Local state or configuration: an
+    /// execution-shaped reconfiguration past the execution handover height
+    /// the host set, returning members jailed until at most this epoch, and
+    /// unconsumed evidence. The locked-transition and epoch-ending rules are
+    /// vote rules and are not re-checked here.
+    fn reconfig_check(&self, block: &Block) -> Result<(), ConnectFault> {
         let Some(rc) = &block.reconfig else {
-            return true;
+            return Ok(());
         };
         if !azbft_crypto::aggregator::verify_vset_pops(&rc.next_set) {
-            return false;
+            return Err(ConnectFault::Reconfig);
         }
-        if self
-            .execution_reconfig_from
-            .is_some_and(|from| block.height >= from)
-            && crate::reconfig::is_execution_reconfig(rc)
-        {
-            return true;
+        if crate::reconfig::is_execution_reconfig(rc) {
+            // Its admissibility is the handover height, which the host learns
+            // from execution: without it (or below it) this core cannot tell.
+            return match self.execution_reconfig_from {
+                Some(from) if block.height >= from => Ok(()),
+                _ => Err(ConnectFault::ReconfigLocalState),
+            };
         }
         if !crate::evidence::verify_reconfig_authorized(
             &self.chain,
@@ -477,22 +491,31 @@ impl ConsensusCore {
             self.epoch,
             &self.operator_set,
         ) {
-            return false;
+            return Err(ConnectFault::Reconfig);
         }
-        if rc.evidence.iter().any(|p| {
+        let consumed = rc.evidence.iter().any(|p| {
             let v = &p.vote_a.inner;
             self.consumed_evidence
                 .contains(&(v.voter, v.epoch, v.round.0))
-        }) {
-            return false;
-        }
-        rc.next_set.members().iter().all(|m| {
+        });
+        let returns_known = rc.next_set.members().iter().all(|m| {
             self.vset.contains(&m.node_id)
                 || self
                     .jailed
                     .get(&m.node_id)
                     .is_some_and(|until| self.epoch >= *until)
-        })
+        });
+        if consumed || !returns_known {
+            return Err(ConnectFault::ReconfigLocalState);
+        }
+        Ok(())
+    }
+
+    /// Certified blocks connected although a check of local state or
+    /// configuration failed (see [`ConnectFault::chain_determined`]); a host
+    /// may export it to spot a node whose local state lags the chain.
+    pub fn local_check_overrides(&self) -> u64 {
+        self.local_check_overrides
     }
 
     /// Stop: a certified block failed validation.

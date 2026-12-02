@@ -312,8 +312,8 @@ impl ConsensusCore {
                     replay_anchors.insert(block.id(), ChainAnchorV2::from_block(block));
                 }
                 // The segment is certified history: each block connects through
-                // the same deterministic checks as a fetched block (the host has
-                // verified the certificates), and a failure stops the core.
+                // the same checks as a fetched block (the host has verified
+                // the certificates); a chain-determined failure stops the core.
                 let mut out = Vec::new();
                 let mut inserted = Vec::new();
                 for b in blocks {
@@ -322,9 +322,17 @@ impl ConsensusCore {
                     if self.tree.get(&id).is_some() || !self.tree.may_extend_root(&b) {
                         continue;
                     }
-                    if let Err(reason) = self.connect_check(&b, false) {
-                        self.halt(b, reason);
-                        return out;
+                    match self.connect_check(&b, false) {
+                        Ok(()) => {}
+                        // Certified history: a check of local state or
+                        // configuration does not overrule it.
+                        Err(reason) if !reason.chain_determined() => {
+                            self.local_check_overrides += 1;
+                        }
+                        Err(reason) => {
+                            self.halt(b, reason);
+                            return out;
+                        }
                     }
                     self.tree.insert_connected(b, true);
                     inserted.push(id);

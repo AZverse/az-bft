@@ -74,9 +74,10 @@ The core may return:
   proposal of one of them;
 - `PeerFault(fault)`: the last `AncestorsFetched` was malformed; attribute it
   to the peer that sent it;
-- `SafetyHalt(evidence)`: a block certified by a quorum failed validation
-  against its parent. The core handles no further event; the Host MUST keep
-  the evidence, raise an alarm and stop.
+- `SafetyHalt(evidence)`: a block certified by a quorum failed a
+  chain-determined check against its parent (see
+  `ConnectFault::chain_determined`). The core handles no further event; the
+  Host MUST keep the evidence, raise an alarm and stop.
 
 The Host MUST process commands in vector order. When handling an event changes
 the safety snapshot (watermarks, high QC or high tip), `Persist` is placed
@@ -127,6 +128,24 @@ proposes on or commits a pending block. The Host serves peers' fills from
 the live fill limit of committed blocks below its tip for that purpose. A
 `FillRequest` carries a height hint only when a verified certificate names a
 block whose height it is derived from.
+
+Before it delivers any `AncestorsFetched` or `SyncApply` event, and before it
+restores voted blocks, the Host MUST give the core the configuration the
+connect checks read: the leader mode and, when execution owns
+reconfiguration, the execution handover height (`set_execution_reconfig_from`),
+together with any jailed set and consumed evidence it holds. A certified block
+that fails only such a check still connects (`local_check_overrides` counts
+it), so a missing value does not stop the node, but it does mean the node
+cannot check that part of the block itself.
+
+A pending fresh proposal must carry the outer signature of the round's leader
+when the core can compute the leader without the parent, and of the block's
+author otherwise. A pending re-proposal whose leader cannot be computed
+without the parent is admitted without an outer signature check: its tip
+(author signature, parent certificate) and its timeout certificate verify, so
+only real tips can be replayed, and the outer signature is checked when the
+proposal is delivered again after its parent connects. The Host's per-peer
+gossip rate limits bound such replays.
 
 ## Evidence responsibility
 

@@ -58,25 +58,39 @@ root.
 ## Connect cascade
 
 When a block connects, each pending child is checked against it: epoch, round
-above its parent certificate, header continuity, the author schedule after the
-parent, the chain-determined part of reconfiguration authorization, and the
-parent certificate itself. The checks depend on the chain alone. A child that
-passes connects and the cascade continues below it. Then the parent
-certificates of the newly connected blocks are absorbed in ascending order,
-and the high QC after them, so commits fire through the normal two-chain rule
-and leave as ordinary `Command::Commit`s with linked certificates.
-`Command::Connected` lists the newly connected blocks; a host holding the full
-proposal of one of them delivers it again, and the core votes it if its round
-is still current.
+above its parent certificate, header continuity, the parent certificate
+itself, the author schedule after the parent, and reconfiguration
+authorization. A child that passes connects and the cascade continues below
+it. Then the parent certificates of the newly connected blocks are absorbed in
+ascending order, and the high QC after them, so commits fire through the
+normal two-chain rule and leave as ordinary `Command::Commit`s with linked
+certificates. `Command::Connected` lists the newly connected blocks; a host
+holding the full proposal of one of them delivers it again, and the core votes
+it if its round is still current.
 
-A certified block that fails a check means a quorum certified an invalid block.
-The core emits `Command::SafetyHalt` with the block, a certificate naming it,
-and the failed check, and handles no further event. An uncertified block that
-fails is dropped.
+Not every check is decided by the chain alone. Epoch, round, header, parent
+certificate, members' proofs of possession, and operator or evidence
+authorization (against the genesis operator set and this epoch's set) are.
+The author schedule depends on the leader mode the host configured, and part
+of reconfiguration authorization on local state or configuration: the
+execution handover height (`set_execution_reconfig_from`), the jailed set, and
+the consumed evidence. A lagging or restarted node, exactly the one that
+fills, may not have that state yet (a checkpoint carries no jailed set, for
+example). `ConnectFault::chain_determined` tells the two classes apart.
+
+A certified block that fails a chain-determined check means a quorum certified
+an invalid block. The core emits `Command::SafetyHalt` with the block, a
+certificate naming it, and the failed check, and handles no further event. A
+certified block that fails only a local-state check connects: the quorum that
+certified it decides, and `local_check_overrides` counts the occurrence so a
+host can spot a node whose state lags the chain. An uncertified block that
+fails any check is dropped.
 
 ## Synchronization and restart
 
-`SyncApply` connects a committed segment through the same checks (the host has
-verified its certificates). After a restart the durable tip becomes the root;
+`SyncApply` connects a committed segment through the same checks and the same
+classification (the host has verified its certificates). Blocks restored from
+a host's voted-chain store (`restore_uncommitted_block`) pass the same checks;
+a local-state failure does not refuse a block this node voted for. After a restart the durable tip becomes the root;
 a persisted high-QC block whose parent is not restored is held as a certified
 pending block, so the first fill request reconnects it.

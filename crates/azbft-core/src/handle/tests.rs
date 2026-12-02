@@ -3922,14 +3922,18 @@ fn skip_leader_collects_the_votes_and_builds_the_round() {
 }
 
 /// Deliver a QC naming the last block of `chain`, then the chain itself as a
-/// fetched page (child first). `Err` is the reason the core halted on.
+/// fetched page (child first). `Err` is the reason the core halted on;
+/// `Ok(true)` says a certified block connected although its author failed this
+/// core's (configured) leader schedule: a local check, which the quorum that
+/// certified the block overrules.
 fn fill_from(
     core: &mut ConsensusCore,
     qc: &QuorumCert,
     chain: &[Block],
-) -> Result<(), crate::command::ConnectFault> {
+) -> Result<bool, crate::command::ConnectFault> {
     let mut out = Vec::new();
     assert!(core.process_qc(qc, &mut out));
+    let before = core.local_check_overrides();
     let blocks = chain.iter().rev().cloned().collect();
     let out = core.handle(Event::AncestorsFetched { blocks }, 0);
     if let Some(halt) = core.safety_halt() {
@@ -3937,7 +3941,7 @@ fn fill_from(
     }
     let last = chain.last().expect("a chain").id();
     assert!(core.contains_block(&last), "{out:?}");
-    Ok(())
+    Ok(core.local_check_overrides() > before)
 }
 
 /// The connect cascade checks each author against the parent it extends: the
@@ -3956,8 +3960,8 @@ fn fill_checks_skip_absent_authors() {
         let target = qc_by(b3.id(), Round(3), &present);
         fill_from(&mut core, &target, &[b1.clone(), b2.clone(), b3])
     };
-    assert_eq!(import(absent), Err(crate::command::ConnectFault::Author));
-    assert_eq!(import(skip), Ok(()));
+    assert_eq!(import(absent), Ok(true));
+    assert_eq!(import(skip), Ok(false));
 }
 
 /// blockchain#174, as a live chain reaches it: b2's parent QC lacks `absent`, the base
@@ -4083,17 +4087,17 @@ fn parent_present_fill_accepts_the_parent_author() {
     };
     assert_eq!(
         import(LeaderSchedule::RoundRobinSkipAbsentParent, late),
-        Ok(())
+        Ok(false)
     );
     assert_eq!(
         import(LeaderSchedule::RoundRobinSkipAbsentParent, skip),
-        Err(crate::command::ConnectFault::Author)
+        Ok(true)
     );
+    assert_eq!(import(LeaderSchedule::RoundRobinSkipAbsent, late), Ok(true));
     assert_eq!(
-        import(LeaderSchedule::RoundRobinSkipAbsent, late),
-        Err(crate::command::ConnectFault::Author)
+        import(LeaderSchedule::RoundRobinSkipAbsent, skip),
+        Ok(false)
     );
-    assert_eq!(import(LeaderSchedule::RoundRobinSkipAbsent, skip), Ok(()));
 }
 
 /// The first fetched block's parent is already connected: its author counts as present
@@ -4115,13 +4119,16 @@ fn parent_present_fill_counts_the_anchor_author() {
     };
     assert_eq!(
         import(LeaderSchedule::RoundRobinSkipAbsentParent, late),
-        Ok(())
+        Ok(false)
     );
     assert_eq!(
         import(LeaderSchedule::RoundRobinSkipAbsentParent, skip),
-        Err(crate::command::ConnectFault::Author)
+        Ok(true)
     );
-    assert_eq!(import(LeaderSchedule::RoundRobinSkipAbsent, skip), Ok(()));
+    assert_eq!(
+        import(LeaderSchedule::RoundRobinSkipAbsent, skip),
+        Ok(false)
+    );
 }
 
 /// The chain B1 <- B2 <- B3 with QCs over each (QC3 commits B2), and a

@@ -182,12 +182,34 @@ pub enum ConnectFault {
     Round,
     /// The header does not follow the parent (height, time, version).
     Header(BlockHeaderV2Error),
-    /// The block's author is not the leader of its round after its parent.
+    /// The block's author is not the leader of its round after its parent
+    /// under this core's leader schedule (host configuration).
     Author,
-    /// The block's reconfiguration is not authorized.
+    /// The block's reconfiguration fails a check decided by the chain and the
+    /// genesis constants: members' proofs of possession, the operator
+    /// signature against the genesis operator set, or the evidence it carries.
     Reconfig,
+    /// The block's reconfiguration is not authorized by this core's local
+    /// state or host configuration: the execution handover height, the jailed
+    /// set, or the consumed evidence.
+    ReconfigLocalState,
     /// The block's parent certificate does not verify.
     ParentCertificate,
+}
+
+impl ConnectFault {
+    /// Whether the failed check is decided by the chain and the genesis
+    /// constants alone (epoch, round, header, parent certificate, the
+    /// chain-determined reconfiguration checks). Only such a failure on a
+    /// certified block stops the core. The others depend on local state or
+    /// host configuration, which a lagging or restarted node may not have
+    /// yet: there a certified block is authoritative and connects.
+    pub fn chain_determined(&self) -> bool {
+        !matches!(
+            self,
+            ConnectFault::Author | ConnectFault::ReconfigLocalState
+        )
+    }
 }
 
 /// Evidence that a quorum certified a block that is invalid against its

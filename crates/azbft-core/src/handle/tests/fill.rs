@@ -688,10 +688,11 @@ fn a_restart_reconnects_the_persisted_high_qc_through_the_fill() {
     assert_eq!(core.high_qc_block(), Some(chain[4].clone()));
 }
 
-/// A synchronized committed segment connects through the same checks: a
-/// certified block by the wrong author stops the core.
+/// A synchronized committed segment connects through the same checks. A
+/// certified block whose author fails this core's configured leader schedule
+/// (a local check) still connects: the quorum that certified it decides.
 #[test]
-fn a_synchronized_segment_with_a_wrong_author_halts_the_core() {
+fn a_synchronized_segment_with_a_wrong_author_connects_over_the_local_schedule() {
     let (kps, vset) = validators();
     let chain = certified_chain(&kps, &vset, 3);
     let mut b2 = chain[1].clone();
@@ -703,13 +704,14 @@ fn a_synchronized_segment_with_a_wrong_author_halts_the_core() {
     let mut core = replica(&kps, &vset, &[]);
     let out = core.handle(
         Event::SyncApply {
-            blocks: vec![chain[0].clone(), b2, b3.clone()],
+            blocks: vec![chain[0].clone(), b2.clone(), b3.clone()],
             commit_qc: qc_of(&kps, &b3),
         },
         100,
     );
-    assert_eq!(halted_reason(&out), Some(ConnectFault::Author));
-    assert_eq!(out.len(), 1, "a halt is emitted alone: {out:?}");
+    assert_eq!(halted_reason(&out), None, "{out:?}");
+    assert!(core.contains_block(&b3.id()));
+    assert_eq!(core.local_check_overrides(), 1);
 }
 
 /// A halt replaces the whole batch: a fault already reported for the same
@@ -971,4 +973,205 @@ fn a_stale_timeout_tip_on_a_committed_over_parent_asks_for_nothing() {
         high_extend: HighExtend::Tip(Box::new(tip)),
     });
     assert_eq!(core.fill_request(), None);
+}
+
+/// A certified block carrying an execution-owned reconfiguration reaches a
+/// core whose host has not set the execution handover yet (a lagging or
+/// restarted node: exactly the one that fills). The handover is host
+/// configuration, not chain state: the block connects, and the override is
+/// counted. With the handover set it connects with no override.
+#[test]
+fn a_certified_execution_reconfiguration_connects_before_the_host_knows_the_handover() {
+    let (kps, vset) = validators();
+    let chain = certified_chain(&kps, &vset, 4);
+    let next = vset_from(
+        kps.iter()
+            .take(3)
+            .map(|k| (k.node_id(), k.pubkey_bytes(), 1u64))
+            .collect(),
+    );
+    let mut b3 = chain[2].clone();
+    b3.reconfig = Some(Reconfig {
+        next_set: next,
+        evidence: vec![],
+        operator_sig: None,
+        jail: None,
+    });
+    let b4 = Block {
+        parent_qc: qc_of(&kps, &b3),
+        ..chain[3].clone()
+    };
+    let run = |handover: Option<u64>| {
+        let mut core = replica(&kps, &vset, &[b4.author]);
+        if let Some(from) = handover {
+            core.set_execution_reconfig_from(from);
+        }
+        deliver(&mut core, &kps, &chain[..2]);
+        deliver(&mut core, &kps, std::slice::from_ref(&b4));
+        let out = fetched(&mut core, vec![b3.clone()]);
+        assert_eq!(halted_reason(&out), None, "{handover:?}: {out:?}");
+        assert!(core.contains_block(&b3.id()), "{handover:?}");
+        core.local_check_overrides()
+    };
+    assert_eq!(run(Some(1)), 0, "handover known");
+    assert_eq!(run(None), 1, "handover unknown");
+    assert_eq!(run(Some(10)), 1, "handover set later than the block");
+}
+
+/// An operator reconfiguration returning a member this core does not know as
+/// jailed (a checkpoint joiner carries no jailed set): a local check, so the
+/// certified block connects; the same block with a forged operator signature
+/// still stops the core.
+#[test]
+fn a_certified_return_of_a_member_unknown_as_jailed_connects() {
+    let (kps, vset) = validators();
+    let chain = certified_chain(&kps, &vset, 4);
+    let returning = Kp::from_seed(9);
+    let next = vset_from(
+        kps.iter()
+            .chain(std::iter::once(&returning))
+            .map(|k| (k.node_id(), k.pubkey_bytes(), 1u64))
+            .collect(),
+    );
+    let reconfig = |signer: &Kp| Reconfig {
+        next_set: next.clone(),
+        evidence: vec![],
+        operator_sig: Some(signer.sign(
+            Domain::Reconfig,
+            &azbft_types::reconfig_signing_bytes(&CHAIN, &next, 0),
+        )),
+        jail: None,
+    };
+    let run = |signer: &Kp| {
+        let mut b3 = chain[2].clone();
+        b3.reconfig = Some(reconfig(signer));
+        let b4 = Block {
+            parent_qc: qc_of(&kps, &b3),
+            ..chain[3].clone()
+        };
+        let mut core = replica(&kps, &vset, &[b4.author]);
+        deliver(&mut core, &kps, &chain[..2]);
+        deliver(&mut core, &kps, std::slice::from_ref(&b4));
+        let out = fetched(&mut core, vec![b3.clone()]);
+        (
+            halted_reason(&out),
+            core.contains_block(&b3.id()),
+            core.local_check_overrides(),
+        )
+    };
+    assert_eq!(run(&Kp::from_seed(999_999)), (None, true, 1));
+    assert_eq!(run(&kps[0]).0, Some(ConnectFault::Reconfig));
+}
+
+/// A certified block whose author is not the leader under this core's
+/// configured schedule (a host that set the wrong leader mode): the schedule
+/// is configuration, so the block connects; an uncertified one is dropped.
+#[test]
+fn a_certified_block_off_the_local_schedule_connects_and_an_uncertified_one_is_dropped() {
+    let (kps, vset) = validators();
+    let chain = certified_chain(&kps, &vset, 4);
+    let mut b3 = chain[2].clone();
+    b3.author = vset.leader(Round(4));
+    let b4 = Block {
+        parent_qc: qc_of(&kps, &b3),
+        ..chain[3].clone()
+    };
+    let mut core = replica(&kps, &vset, &[b4.author]);
+    deliver(&mut core, &kps, &chain[..2]);
+    deliver(&mut core, &kps, std::slice::from_ref(&b4));
+    let out = fetched(&mut core, vec![b3.clone()]);
+    assert_eq!(halted_reason(&out), None, "{out:?}");
+    assert!(core.contains_block(&b3.id()));
+    assert_eq!(core.local_check_overrides(), 1);
+    // Uncertified: a live proposal by the wrong author, pending on a parent
+    // that then connects, is dropped.
+    let chain = certified_chain(&kps, &vset, 4);
+    let mut off = chain[3].clone();
+    off.author = vset.leader(Round(5));
+    let mut core = replica(&kps, &vset, &[off.author]);
+    core.set_leader_mode(LeaderSchedule::RoundRobinSkipAbsent);
+    deliver(&mut core, &kps, &chain[..2]);
+    deliver(&mut core, &kps, std::slice::from_ref(&off));
+    assert_eq!(core.block_state(&off.id()), Some(BlockState::Pending));
+    core.set_leader_mode(LeaderSchedule::RoundRobin);
+    let out = fetched(&mut core, vec![chain[2].clone()]);
+    assert_eq!(halted_reason(&out), None);
+    assert_eq!(core.block_state(&off.id()), None);
+    assert_eq!(core.local_check_overrides(), 0);
+}
+
+/// Every path to "connected" runs the same checks: a voted block restored from
+/// a host's store with a forged reconfiguration authorization or an invalid
+/// header is refused, and one whose author fails only the configured leader
+/// schedule (a local check) is restored.
+#[test]
+fn a_restored_block_passes_the_connect_checks() {
+    let (kps, vset) = validators();
+    let chain = certified_chain(&kps, &vset, 3);
+    let restored = |block: &Block| {
+        let mut core = replica(&kps, &vset, &[]);
+        core.restore_uncommitted_block(&chain[0]).unwrap();
+        core.restore_uncommitted_block(&chain[1]).unwrap();
+        core.restore_uncommitted_block(block)
+    };
+    assert_eq!(restored(&chain[2]), Ok(()));
+    let next = vset_from(
+        kps.iter()
+            .take(3)
+            .map(|k| (k.node_id(), k.pubkey_bytes(), 1u64))
+            .collect(),
+    );
+    let mut forged = chain[2].clone();
+    forged.reconfig = Some(Reconfig {
+        next_set: next.clone(),
+        evidence: vec![],
+        operator_sig: Some(kps[0].sign(
+            Domain::Reconfig,
+            &azbft_types::reconfig_signing_bytes(&CHAIN, &next, 0),
+        )),
+        jail: None,
+    });
+    assert!(restored(&forged).is_err(), "forged reconfiguration");
+    let mut bad = chain[2].clone();
+    bad.height = 9;
+    assert!(restored(&bad).is_err(), "invalid header");
+    let mut off = chain[2].clone();
+    off.author = vset.leader(Round(4));
+    assert_eq!(restored(&off), Ok(()), "off the configured schedule");
+}
+
+/// Members' proofs of possession are chain-determined: a certified
+/// execution-owned reconfiguration (handover known) whose next set carries a
+/// swapped proof stops the core, whatever the local state.
+#[test]
+fn a_certified_reconfiguration_with_a_bad_proof_of_possession_halts_the_core() {
+    let (kps, vset) = validators();
+    let chain = certified_chain(&kps, &vset, 4);
+    let next = vset_from(
+        kps.iter()
+            .take(3)
+            .map(|k| (k.node_id(), k.pubkey_bytes(), 1u64))
+            .collect(),
+    );
+    let mut members = next.members().to_vec();
+    let pop = members[0].bls_pop.clone();
+    members[0].bls_pop = members[1].bls_pop.clone();
+    members[1].bls_pop = pop;
+    let mut b3 = chain[2].clone();
+    b3.reconfig = Some(Reconfig {
+        next_set: ValidatorSet::new_members(members),
+        evidence: vec![],
+        operator_sig: None,
+        jail: None,
+    });
+    let b4 = Block {
+        parent_qc: qc_of(&kps, &b3),
+        ..chain[3].clone()
+    };
+    let mut core = replica(&kps, &vset, &[b4.author]);
+    core.set_execution_reconfig_from(1);
+    deliver(&mut core, &kps, &chain[..2]);
+    deliver(&mut core, &kps, std::slice::from_ref(&b4));
+    let out = fetched(&mut core, vec![b3]);
+    assert_eq!(halted_reason(&out), Some(ConnectFault::Reconfig));
 }
