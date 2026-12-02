@@ -38,6 +38,15 @@ for each new target. When the gap above the root exceeds the live fill limit,
 or the certified window is full, it emits `Command::FillTooFar` instead and the
 host synchronizes committed history.
 
+Heights are evidence only when a verified certificate names the block: an
+uncertified proposal's height is its leader's claim, which its parent
+certificate does not sign. The gap is measured to the highest certified block
+held, and a request names a height to peers only from a certified block; a
+claimed height may only shorten the page. A reference certified no later than
+the root (a stale timeout certificate's tip on a branch committed over, say)
+names nothing to fetch, and a late page for blocks committed since is stale,
+not a fault.
+
 The host fetches the page from peers and delivers it with
 `Event::AncestorsFetched`, child first. The first block must be one a held
 certificate names and each next block the parent the previous block names;

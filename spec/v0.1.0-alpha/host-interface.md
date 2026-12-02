@@ -67,7 +67,9 @@ The core may return:
   deliver them with `AncestorsFetched`; retry other peers while
   `fill_request` still names the target;
 - `FillTooFar { target, height, certified }`: synchronize committed history
-  instead (`certified` says whether a verified certificate backs `height`);
+  instead; the gap is measured from certified heights only, and `certified`
+  is false only for a full fill window whose target height is unknown
+  (`height` is then 0);
 - `Connected(block_ids)`: pending blocks connected; deliver again any held
   proposal of one of them;
 - `PeerFault(fault)`: the last `AncestorsFetched` was malformed; attribute it
@@ -121,7 +123,10 @@ A proposal whose parent is not connected is admitted as a pending block (see
 to the core and keeps the full proposal while its block is pending, within a
 bound of its choosing, to deliver it again on `Connected`. The core never votes,
 proposes on or commits a pending block. The Host serves peers' fills from
-`ancestor_page` and, below the root, from its commit log.
+`ancestor_page` and, below the root, from its commit log; it keeps at least
+the live fill limit of committed blocks below its tip for that purpose. A
+`FillRequest` carries a height hint only when a verified certificate names a
+block whose height it is derived from.
 
 ## Evidence responsibility
 
