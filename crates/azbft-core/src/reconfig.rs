@@ -130,6 +130,31 @@ pub fn verify_checkpoint(
     true
 }
 
+/// Who authorizes a change of the validator set.
+///
+/// The default is [`ExecutionDerived`](Self::ExecutionDerived). A host that
+/// wants the operator, evidence and jail paths must ask for
+/// [`Operator`](Self::Operator) explicitly.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ReconfigAuthority {
+    /// From genesis, every reconfiguration names the set the host's execution
+    /// derived, and nothing else ([`is_execution_reconfig`]). The core:
+    ///
+    /// * refuses to stage an operator, evidence or jail request;
+    /// * does not vote for a block whose reconfiguration carries an operator
+    ///   signature, evidence or a jail record, at any height, whatever
+    ///   operator keys it was built with;
+    /// * ignores [`ConsensusCore::set_execution_reconfig_from`](crate::ConsensusCore::set_execution_reconfig_from),
+    ///   so no handover height can reopen the operator path.
+    #[default]
+    ExecutionDerived,
+    /// Operator-signed, evidence-justified and jail reconfigurations, until an
+    /// optional handover height set with
+    /// [`ConsensusCore::set_execution_reconfig_from`](crate::ConsensusCore::set_execution_reconfig_from).
+    /// For tests, simulations and development networks.
+    Operator,
+}
+
 /// The only reconfiguration shape accepted once execution owns the validator
 /// set: a non-empty next set and nothing an operator or evidence would add.
 pub fn is_execution_reconfig(rc: &Reconfig) -> bool {

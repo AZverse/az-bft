@@ -27,17 +27,24 @@ pub enum Event {
         context: ProposalBuildContext,
         payload: Vec<u8>,
     },
+    /// Stages an operator-signed reconfiguration. Ignored unless the core runs
+    /// under [`ReconfigAuthority::Operator`](crate::ReconfigAuthority::Operator).
     RequestReconfig(ValidatorSet, Vec<u8>),
     /// Operator-submitted, evidence-justified removal of a single misbehaving
     /// validator. The core validates (target in current set + proof names it +
     /// proof verifies) before staging a `Reconfig`; invalid submissions are
-    /// silently dropped.
+    /// silently dropped. Ignored unless the core runs under
+    /// [`ReconfigAuthority::Operator`](crate::ReconfigAuthority::Operator).
     RequestRemoval(NodeId, EquivocationProof),
     /// Stages an operator-authorized temporary removal. The supplied set must
     /// exclude the offender and the jail terms are covered by the signature.
+    /// Ignored unless the core runs under
+    /// [`ReconfigAuthority::Operator`](crate::ReconfigAuthority::Operator).
     RequestJail(ValidatorSet, Vec<u8>, JailRecord),
     /// Stages the set the host's execution derived for the coming epoch. It
-    /// carries no operator signature and is ignored until the host has set
+    /// carries no operator signature. Under
+    /// [`ReconfigAuthority::Operator`](crate::ReconfigAuthority::Operator) it
+    /// is ignored until the host has set
     /// [`ConsensusCore::set_execution_reconfig_from`](crate::ConsensusCore::set_execution_reconfig_from).
     RequestExecutionReconfig(ValidatorSet),
     /// Applies an already verified committed chain segment through the normal
