@@ -27,7 +27,7 @@ pub use cert::{
     max_group_rank, BlsAgg, FreshCert, HighExtend, NoEndorsement, NoEndorsementCert, NoTipCert,
     QuorumCert, Rank, SignerBitmap, TcGroup, TimeoutCert, TimeoutInfo, Tip, BLS_SIGNATURE_BYTES,
 };
-pub use checkpoint::Checkpoint;
+pub use checkpoint::{Checkpoint, CheckpointRecoveryStateV1};
 pub use consensus_message::{ConsensusMessage, Signed};
 pub use evidence::{EquivocationProof, TipEquivocation};
 pub use ids::*;

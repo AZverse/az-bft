@@ -472,25 +472,8 @@ impl ConsensusCore {
                     // pins the behaviour that follows.
                     if i + 1 == n {
                         if let Some(rc) = &block.reconfig {
-                            if let Some(jr) = &rc.jail {
-                                self.jailed.insert(jr.offender, jr.until_epoch);
-                            } else {
-                                for m in rc.next_set.members() {
-                                    let id = &m.node_id;
-                                    if !self.vset.contains(id) && self.jailed.contains_key(id) {
-                                        self.jailed.remove(id);
-                                    }
-                                }
-                            }
-                            // Consumed-evidence replay protection: record each carried equivocation proof as
-                            // consumed so the same act cannot be replayed in a later
-                            // reconfig to punish the offender twice (consumed-evidence replay protection).
-                            // Key = the act (voter, epoch, round); insert-only.
-                            // Deterministic — every node applies the same committed block.
-                            for p in &rc.evidence {
-                                let v = &p.vote_a.inner;
-                                self.consumed_evidence.insert((v.voter, v.epoch, v.round.0));
-                            }
+                            crate::apply_reconfiguration_jail(&mut self.jailed, &self.vset, rc);
+                            crate::record_reconfiguration_evidence(&mut self.consumed_evidence, rc);
                         }
                     }
                     // Commit-certificate linkage:`commit_qc` certifies
