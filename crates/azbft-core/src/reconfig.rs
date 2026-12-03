@@ -7,9 +7,10 @@
 use azbft_crypto::aggregator::verify_agg;
 use azbft_crypto::domain::Domain;
 use azbft_types::{
-    Block, ChainAnchorV2, Checkpoint, CommitCert, EpochChangeCert, Hash, QuorumCert, Reconfig,
-    ValidatorSet,
+    Block, ChainAnchorV2, Checkpoint, CheckpointRecoveryStateV1, CommitCert, EpochChangeCert, Hash,
+    NodeId, QuorumCert, Reconfig, ValidatorSet,
 };
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Verifies that `block` is committed by a certified child: two QCs in
 /// consecutive rounds.
@@ -64,70 +65,128 @@ pub fn verify_commit_cert(chain: &Hash, cc: &CommitCert, vset: &ValidatorSet) ->
     verify_two_chain_commit(chain, &cc.block, &cc.child, &cc.commit_qc, vset)
 }
 
-/// Verifies a checkpoint from the genesis validator set.
-///
-/// The epoch-change chain contains exactly one certificate per preceding
-/// epoch, in order and without gaps. Validation and adoption use the same
-/// sequence, whose terminal certificate identifies the checkpoint commit proof.
+/// Apply the jail/return effects carried by a committed reconfiguration.
+pub fn apply_reconfiguration_jail(
+    jailed: &mut BTreeMap<NodeId, u64>,
+    current: &ValidatorSet,
+    reconfiguration: &Reconfig,
+) {
+    if let Some(record) = &reconfiguration.jail {
+        jailed.insert(record.offender, record.until_epoch);
+    } else {
+        for member in reconfiguration.next_set.members() {
+            if !current.contains(&member.node_id) {
+                jailed.remove(&member.node_id);
+            }
+        }
+    }
+}
+
+/// Record the evidence acts consumed by a committed reconfiguration.
+pub fn record_reconfiguration_evidence(
+    consumed: &mut BTreeSet<(NodeId, u64, u64)>,
+    reconfiguration: &Reconfig,
+) {
+    for proof in &reconfiguration.evidence {
+        let vote = &proof.vote_a.inner;
+        consumed.insert((vote.voter, vote.epoch, vote.round.0));
+    }
+}
+
+/// The active validator set and reconfiguration state verified from genesis.
+pub struct VerifiedCheckpointEpochChain {
+    validator_set: ValidatorSet,
+    recovery_state: CheckpointRecoveryStateV1,
+}
+
+impl VerifiedCheckpointEpochChain {
+    pub fn validator_set(&self) -> &ValidatorSet {
+        &self.validator_set
+    }
+
+    pub fn into_recovery_state(self) -> CheckpointRecoveryStateV1 {
+        self.recovery_state
+    }
+}
+
+/// Authenticate all transitions from genesis into `epoch` and project the
+/// state they committed. The active set is the signer set for an in-epoch
+/// anchor. An epoch-boundary checkpoint uses the terminal transition signers.
+pub fn verify_checkpoint_epoch_chain(
+    chain: &Hash,
+    genesis_vset: &ValidatorSet,
+    epoch: u64,
+    ecc_chain: &[EpochChangeCert],
+) -> Option<VerifiedCheckpointEpochChain> {
+    use azbft_crypto::aggregator::verify_vset_pops;
+
+    if ecc_chain.len() as u64 != epoch || !verify_vset_pops(genesis_vset) {
+        return None;
+    }
+    let mut validator_set = genesis_vset.clone();
+    let mut recovery_state = CheckpointRecoveryStateV1::default();
+    for (index, ecc) in ecc_chain.iter().enumerate() {
+        if !verify_epoch_change_cert(chain, ecc, &validator_set, index as u64) {
+            return None;
+        }
+        let reconfiguration = ecc.reconfig_block.reconfig.as_ref()?;
+        if !verify_vset_pops(&reconfiguration.next_set) {
+            return None;
+        }
+        apply_reconfiguration_jail(
+            &mut recovery_state.jailed_validators,
+            &validator_set,
+            reconfiguration,
+        );
+        record_reconfiguration_evidence(&mut recovery_state.consumed_evidence, reconfiguration);
+        validator_set = reconfiguration.next_set.clone();
+    }
+    Some(VerifiedCheckpointEpochChain {
+        validator_set,
+        recovery_state,
+    })
+}
+
+/// Verifies a boundary checkpoint and returns the state from the authenticated
+/// epoch-change chain. An epoch-zero proof retains the legacy verification path.
+pub fn verify_checkpoint_recovery_state(
+    chain: &Hash,
+    cp: &Checkpoint,
+    genesis_vset: &ValidatorSet,
+    ecc_chain: &[EpochChangeCert],
+) -> Option<CheckpointRecoveryStateV1> {
+    let certified_anchor = ChainAnchorV2::from_block(&cp.commit_cert.block);
+    if cp.chain_anchor != certified_anchor || cp.height != certified_anchor.height {
+        return None;
+    }
+
+    let verified = verify_checkpoint_epoch_chain(chain, genesis_vset, cp.epoch, ecc_chain)?;
+    if verified.validator_set != cp.validator_set {
+        return None;
+    }
+
+    if let Some(last) = ecc_chain.last() {
+        if cp.commit_cert.block != last.reconfig_block
+            || cp.commit_cert.child != last.child_block
+            || cp.commit_cert.commit_qc != last.commit_qc
+        {
+            return None;
+        }
+    } else if !verify_commit_cert(chain, &cp.commit_cert, genesis_vset) {
+        return None;
+    }
+
+    Some(verified.recovery_state)
+}
+
+/// Verifies a checkpoint from the configured genesis validator set.
 pub fn verify_checkpoint(
     chain: &Hash,
     cp: &Checkpoint,
     genesis_vset: &ValidatorSet,
     ecc_chain: &[EpochChangeCert],
 ) -> bool {
-    // Epoch `e` requires certificates for epochs `0..e`.
-    if ecc_chain.len() as u64 != cp.epoch {
-        return false;
-    }
-    let certified_anchor = ChainAnchorV2::from_block(&cp.commit_cert.block);
-    if cp.chain_anchor != certified_anchor || cp.height != certified_anchor.height {
-        return false;
-    }
-
-    // The trust root itself must carry a proof of possession for every key.
-    if !azbft_crypto::aggregator::verify_vset_pops(genesis_vset) {
-        return false;
-    }
-    let mut cur_vset = genesis_vset.clone();
-    let mut signer_vset = genesis_vset.clone();
-    // Advance through the exact certificate sequence supplied for adoption.
-    for (k, ecc) in ecc_chain.iter().enumerate() {
-        if !verify_epoch_change_cert(chain, ecc, &cur_vset, k as u64) {
-            return false;
-        }
-        // Every member of an adopted set must carry a BLS key with a valid
-        // proof of possession.
-        if !azbft_crypto::aggregator::verify_vset_pops(ecc.next_set()) {
-            return false;
-        }
-        signer_vset = cur_vset.clone();
-        cur_vset = ecc.next_set().clone();
-    }
-    if cur_vset != cp.validator_set {
-        return false;
-    }
-    // The checkpoint anchor must be the terminal epoch-change certificate.
-    if cp.epoch > 0 {
-        let last = &ecc_chain[ecc_chain.len() - 1];
-        if cp.commit_cert.block != last.reconfig_block
-            || cp.commit_cert.child != last.child_block
-            || cp.commit_cert.commit_qc != last.commit_qc
-        {
-            return false;
-        }
-    }
-    if !verify_commit_cert(chain, &cp.commit_cert, &signer_vset) {
-        return false;
-    }
-    if cp.epoch > 0 {
-        if cp.commit_cert.block.epoch != cp.epoch - 1 {
-            return false;
-        }
-        if cp.commit_cert.block.reconfig.is_none() {
-            return false;
-        }
-    }
-    true
+    verify_checkpoint_recovery_state(chain, cp, genesis_vset, ecc_chain).is_some()
 }
 
 /// Who authorizes a change of the validator set.
@@ -382,6 +441,23 @@ mod tests {
     /// off to `next` (the active set for `epoch+1`). Rounds are arbitrary but
     /// consecutive (R0=5, child=6).
     fn ecc_handoff(epoch: u64, signer_kps: &[Keypair], next: ValidatorSet) -> EpochChangeCert {
+        ecc_handoff_reconfiguration(
+            epoch,
+            signer_kps,
+            Reconfig {
+                next_set: next,
+                evidence: vec![],
+                operator_sig: None,
+                jail: None,
+            },
+        )
+    }
+
+    fn ecc_handoff_reconfiguration(
+        epoch: u64,
+        signer_kps: &[Keypair],
+        reconfiguration: Reconfig,
+    ) -> EpochChangeCert {
         let r0 = 5u64;
         let recfg = Block {
             header_version: BLOCK_HEADER_VERSION_V2,
@@ -392,12 +468,7 @@ mod tests {
             parent_qc: QuorumCert::genesis(),
             payload_hash: blake3_id(&format!("recfg-{epoch}")),
             author: NodeId::default(),
-            reconfig: Some(Reconfig {
-                next_set: next,
-                evidence: vec![],
-                operator_sig: None,
-                jail: None,
-            }),
+            reconfig: Some(reconfiguration),
         };
         let qc_recfg = qc_over_in(epoch, recfg.id(), Round(r0), signer_kps);
         let child = Block {
@@ -463,6 +534,87 @@ mod tests {
         assert!(verify_checkpoint(&CHAIN, &cp, &genesis_vset, &chain));
         assert_eq!(cp.epoch, 3);
         assert_eq!(&cp.validator_set, chain.last().unwrap().next_set());
+    }
+
+    #[test]
+    fn checkpoint_rebuilds_verified_jail_and_consumed_evidence_across_return() {
+        let (keys, genesis) = validators();
+        let (key_without_last, _) = vset_from_seeds(&[1, 2, 3]);
+        let (key_without_first, jailed_set) = vset_from_seeds(&[2, 3, 4]);
+        let voter = keys[3].node_id();
+        let vote = |block_id| Signed {
+            inner: Vote {
+                epoch: 0,
+                block_id,
+                round: Round(1),
+                voter,
+            },
+            sig: keys[3].sign_bls(Domain::Vote, &vote_digest(&CHAIN, 0, &block_id, Round(1)).0),
+        };
+        let proof = EquivocationProof::new(vote(Hash([1; 32])), vote(Hash([2; 32])));
+        let offender = keys[0].node_id();
+        let mut chain = vec![
+            ecc_handoff_reconfiguration(
+                0,
+                &keys,
+                Reconfig {
+                    next_set: genesis.without(&voter),
+                    evidence: vec![proof],
+                    operator_sig: None,
+                    jail: None,
+                },
+            ),
+            ecc_handoff(1, &key_without_last, genesis.clone()),
+            ecc_handoff_reconfiguration(
+                2,
+                &keys,
+                Reconfig {
+                    next_set: jailed_set.clone(),
+                    evidence: vec![],
+                    operator_sig: None,
+                    jail: Some(JailRecord {
+                        offender,
+                        until_epoch: 3,
+                    }),
+                },
+            ),
+        ];
+        let checkpoint = |chain: &[EpochChangeCert], validator_set| {
+            let last = chain.last().unwrap();
+            Checkpoint {
+                height: last.reconfig_block.height,
+                epoch: chain.len() as u64,
+                validator_set,
+                chain_anchor: ChainAnchorV2::from_block(&last.reconfig_block),
+                commit_cert: CommitCert {
+                    block: last.reconfig_block.clone(),
+                    child: last.child_block.clone(),
+                    commit_qc: last.commit_qc.clone(),
+                },
+            }
+        };
+        let cp = checkpoint(&chain, jailed_set);
+        let state = verify_checkpoint_recovery_state(&CHAIN, &cp, &genesis, &chain).unwrap();
+        assert_eq!(state.jailed_validators, BTreeMap::from([(offender, 3)]));
+        assert_eq!(state.consumed_evidence, BTreeSet::from([(voter, 0, 1)]));
+
+        let mut wrong = chain.clone();
+        wrong[2]
+            .reconfig_block
+            .reconfig
+            .as_mut()
+            .unwrap()
+            .jail
+            .as_mut()
+            .unwrap()
+            .until_epoch = 99;
+        assert!(verify_checkpoint_recovery_state(&CHAIN, &cp, &genesis, &wrong).is_none());
+
+        chain.push(ecc_handoff(3, &key_without_first, genesis.clone()));
+        let cp = checkpoint(&chain, genesis.clone());
+        let state = verify_checkpoint_recovery_state(&CHAIN, &cp, &genesis, &chain).unwrap();
+        assert!(state.jailed_validators.is_empty());
+        assert_eq!(state.consumed_evidence, BTreeSet::from([(voter, 0, 1)]));
     }
 
     #[test]
