@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+pub mod ancestry;
 pub mod blocktree;
 pub mod command;
 pub mod event;
@@ -10,6 +11,9 @@ pub mod pacemaker;
 pub mod pending;
 pub mod reconfig;
 pub mod state;
+pub use ancestry::{
+    is_direct_two_chain_shape, AncestryError, RetainedFinalityPath, MAX_ANCESTRY_MEMBERS,
+};
 pub use blocktree::*;
 pub use command::*;
 pub use event::*;
