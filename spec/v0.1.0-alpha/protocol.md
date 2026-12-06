@@ -133,8 +133,9 @@ blocks and payloads arrive:
 3. It is a tip and the leader holds a no-endorsement certificate for `r`: a
    fresh proposal on the tip's parent QC, carrying that certificate.
 4. It is a tip the leader can re-propose — it holds its payload, knows its
-   parent, its header is valid against the parent, its author led its round,
-   its reconfiguration is admissible and it passes the epoch gate at `r`:
+   parent, its header is valid against the parent, its timestamp is within
+   the future bound of the leader's clock, its author led its round, its
+   reconfiguration is admissible and it passes the epoch gate at `r`:
    re-propose it unchanged with the TC.
 5. Otherwise: broadcast a `RoundRecovery { epoch, r, tc }` (once per round)
    and wait for a no-endorsement certificate or for the tip's parent or
@@ -341,6 +342,7 @@ equals `B`'s), so at most `2f` exist.
 | D7 | No last-round certificate inside timeouts. | Liveness only; the relay, stale answers and the no-tip certificates carried in tips propagate rounds. |
 | D8 | No lock gate (`preferred_round` is a monitor). | The paper's rule set; the argument above does not use a lock. |
 | D9 | A leader re-proposes only a tip whose payload it holds. | It only withholds proposals; without it a payload withheld everywhere could stall every round. |
+| D10 | A leader re-proposes only a tip within the future bound of its own clock. | It only withholds re-proposals, as D9 does. A tip stamped past the bound is refused by every voter whose clock agrees with the leader's, so re-proposing it would only waste the round; the no-endorsement path proposes a fresh block instead. |
 
 ## Epoch boundary
 

@@ -11,6 +11,7 @@
 //! pure `Event -> Vec<Command>` transition.
 
 use crate::command::SafetySnapshot;
+use crate::event::LogicalTime;
 use crate::{
     blocktree::{BlockTree, PendingClass, TreeLimits},
     pacemaker::Pacemaker,
@@ -124,6 +125,10 @@ pub struct ConsensusCore {
     /// Votes this node cast below its monitored two-chain lock (a monitor,
     /// see [`SafetyRules::preferred_round`]).
     pub(crate) votes_below_lock: u64,
+    /// The wall clock of the transition being handled: the logical time the
+    /// host passed to the latest [`handle`](Self::handle) call. `None` before
+    /// the first. Read only by the leader's re-proposal decision.
+    pub(crate) clock_ms: Option<LogicalTime>,
     /// Blocks whose payload the host holds: delivered through the proposal
     /// path (which the host enters only with the payload), committed or
     /// synchronized, restored, or announced with `Event::PayloadAvailable`. A
@@ -323,6 +328,7 @@ impl ConsensusCore {
             last_recovery_round: Round(0),
             payload_requested: None,
             votes_below_lock: 0,
+            clock_ms: None,
             available: BTreeSet::new(),
             tree,
             chain_anchor: ChainAnchorV2::default(),

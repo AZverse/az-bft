@@ -985,6 +985,118 @@ fn a_leader_that_receives_the_tips_payload_reproposes_it() {
         Command::Broadcast(ConsensusMessage::Proposal(p)) if p.inner.tip == f.tip2)));
 }
 
+/// A tip stamped beyond the future bound of the leader's clock
+/// (its author's clock was ahead) is refused by every voter whose clock agrees
+/// with the leader's. Re-proposing it wastes the round and every later round
+/// whose certificate still names it, until wall-clock time reaches it; the
+/// leader asks for no-endorsements instead and proposes a fresh block.
+#[test]
+fn a_leader_does_not_repropose_a_tip_beyond_its_future_bound() {
+    let f = fixture();
+    let me = (0..4)
+        .find(|i| f.kps[*i].node_id() == f.vset.leader(Round(3)))
+        .unwrap();
+    let early = f.b2.timestamp_ms - MAX_FUTURE_DRIFT_MS - 1;
+    let mut leader = core_as(&f.vset, me);
+    leader.restore_uncommitted_block(&f.b1).unwrap();
+    let mut out = Vec::new();
+    assert!(leader.process_qc(&f.qc1, &mut out));
+    let mut out = Vec::new();
+    leader.process_tc(&f.tc2, &mut out);
+    assert!(out
+        .iter()
+        .any(|c| matches!(c, Command::Broadcast(ConsensusMessage::RoundRecovery(_)))));
+    // The tip's payload arrives while the tip is still beyond the bound.
+    let out = leader.handle(Event::PayloadAvailable(f.b2.id()), early);
+    assert!(
+        !out.iter()
+            .any(|c| matches!(c, Command::Broadcast(ConsensusMessage::Proposal(_)))),
+        "re-proposed a tip every voter at this clock refuses"
+    );
+    let refused = f.replica().handle(
+        Event::Proposal(f.reproposal(3, &f.tip2, &f.tc2, f.leader(3))),
+        early,
+    );
+    assert_eq!(vote_round(&refused, &f.b2), None);
+    // The no-endorsements of validators that did not vote the tip let it
+    // propose a fresh block in the same round.
+    let mut created = None;
+    for k in f.kps.iter().take(3) {
+        let msg = NoEndorsement {
+            epoch: 0,
+            round: Round(3),
+            tip_qc_round: Round(1),
+        };
+        let ne = Signed {
+            inner: NoEndorsementVote {
+                msg,
+                sender: k.node_id(),
+            },
+            sig: k.sign(
+                Domain::NoEndorsement,
+                &no_endorsement_digest(&CHAIN, &msg).0,
+            ),
+        };
+        let out = leader.handle(Event::NoEndorsement(ne), early);
+        created = created.or(out.into_iter().find_map(|c| match c {
+            Command::CreatePayload { round, parent } => Some((round, parent)),
+            _ => None,
+        }));
+    }
+    let (round, parent) = created.expect("a payload request after the NEC");
+    let context = leader
+        .proposal_build_context(round, &parent, early)
+        .unwrap();
+    let out = leader.handle(
+        Event::PayloadReady {
+            context,
+            payload: b"fresh".to_vec(),
+        },
+        early,
+    );
+    let proposal = out
+        .iter()
+        .find_map(|c| match c {
+            Command::Broadcast(ConsensusMessage::Proposal(p)) => Some(p.inner.clone()),
+            _ => None,
+        })
+        .expect("a fresh proposal");
+    assert!(matches!(
+        proposal.tip.fresh.as_deref(),
+        Some(FreshCert::Nec(_))
+    ));
+    let out = f.replica().handle(
+        Event::Proposal(Signed {
+            sig: f
+                .leader(3)
+                .sign(Domain::Proposal, &proposal_signing_bytes(&CHAIN, &proposal)),
+            inner: proposal.clone(),
+        }),
+        early,
+    );
+    assert_eq!(vote_round(&out, &proposal.tip.block), Some(Round(3)));
+}
+
+#[test]
+fn a_leader_reproposes_a_tip_at_its_future_bound() {
+    let f = fixture();
+    let me = (0..4)
+        .find(|i| f.kps[*i].node_id() == f.vset.leader(Round(3)))
+        .unwrap();
+    let mut leader = core_as(&f.vset, me);
+    leader.restore_uncommitted_block(&f.b1).unwrap();
+    let mut out = Vec::new();
+    assert!(leader.process_qc(&f.qc1, &mut out));
+    let mut out = Vec::new();
+    leader.process_tc(&f.tc2, &mut out);
+    let out = leader.handle(
+        Event::PayloadAvailable(f.b2.id()),
+        f.b2.timestamp_ms - MAX_FUTURE_DRIFT_MS,
+    );
+    assert!(out.iter().any(|c| matches!(c,
+        Command::Broadcast(ConsensusMessage::Proposal(p)) if p.inner.tip == f.tip2)));
+}
+
 // ---- commit on certifying rounds, certificates, ECC ----
 
 #[test]

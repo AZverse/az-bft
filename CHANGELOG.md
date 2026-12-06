@@ -5,7 +5,18 @@ Semantic Versioning for source releases, including prerelease identifiers.
 
 ## [Unreleased]
 
-### Block time and wall clocks (documentation and tests; no behaviour change)
+### Block time and wall clocks (behaviour change: leader re-proposals)
+
+- A leader re-proposes a timeout certificate's tip only if the tip is within
+  the future bound of its own clock, as it would require to vote for it
+  (protocol deviation D10). Before, a leader holding the payload of a tip
+  stamped past that bound re-proposed it, every voter with an agreeing clock
+  refused it, and the round was lost; so was every later round whose
+  certificate still named the tip, until wall-clock time reached it (up to
+  55 s for a tip one full step after its parent). Now the leader takes the
+  no-endorsement path and proposes a fresh block in the same round. The core
+  keeps the clock of the last `handle` call for this (`clock_ms`); no wire or
+  API change.
 
 - `docs/block-time.md` states the clock assumption (more than two thirds of
   the stake on clocks that agree within 5 s), the bounds it gives chain time

@@ -123,6 +123,14 @@ certificate keeps the tip's timestamp, and voters apply only the future bound
 to it (above). A fresh block justified by a no-endorsement certificate is a
 fresh block and gets the full window.
 
+A leader re-proposes a tip only if the tip is within the future bound of its
+own clock, the bound it would apply as a voter. A tip stamped further ahead,
+by a proposer whose clock was ahead, was refused by the validators whose clocks
+agree, and they would refuse its re-proposal too, in this round and in every
+later one whose certificate still names it, until wall-clock time reaches it.
+The leader asks for no-endorsements instead. The validators that did not vote
+the tip send them, and the leader proposes a fresh block in the same round.
+
 ## Restart and replay
 
 Live checks need the clock; nothing else does. Committed history, blocks
@@ -164,4 +172,6 @@ and never feed a clock into replay validation.
 - `crates/azbft-core/tests/chain_anchor_v2.rs`: the same bounds through the
   core: proposal building, proposal acceptance and a stalled chain resuming.
 - `crates/azbft-core/src/handle/tests/tail_fork_rules.rs`: re-proposals after
-  a view change against a voter clock behind or far ahead.
+  a view change against a voter clock behind or far ahead, and a leader that
+  declines a tip past its future bound and proposes with a no-endorsement
+  certificate instead.
