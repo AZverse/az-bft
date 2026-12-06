@@ -5,6 +5,21 @@ Semantic Versioning for source releases, including prerelease identifiers.
 
 ## [Unreleased]
 
+### Block time and wall clocks (documentation and tests; no behaviour change)
+
+- `docs/block-time.md` states the clock assumption (more than two thirds of
+  the stake on clocks that agree within 5 s), the bounds it gives chain time
+  against wall-clock time (at most 5 s ahead, at most 30 s behind outside a
+  catch-up, no accumulation), what happens when clocks disagree, re-proposals
+  after view changes, and clock-free replay. It separates the consensus rules
+  from host operations.
+- The header-version text of the specification now states the past bound and
+  its catch-up allowance, which the code already enforced.
+- Tests cover each bound to the millisecond, the proposer's `ClockBehind`
+  path, catch-up after a stall, re-proposals against a skewed voter, and
+  multi-block runs with a drifting clock, extreme legal timestamps and half the
+  stake out of agreement.
+
 ### Execution-derived reconfiguration by default (API; behaviour change)
 
 - New `ReconfigAuthority`, set with `ConsensusCore::with_reconfig_authority`

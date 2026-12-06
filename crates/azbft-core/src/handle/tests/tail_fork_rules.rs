@@ -588,6 +588,50 @@ fn v3_a_reproposal_keeps_its_timestamp_without_the_past_drift_bound() {
 }
 
 #[test]
+fn v3_a_skewed_voter_holds_a_reproposal_to_the_future_bound_to_the_millisecond() {
+    // After the view change of round 2, B2 is re-proposed with its author's timestamp. A voter
+    // whose clock is behind takes it while the timestamp is within 5 s of its clock; a voter far
+    // ahead takes it however old it is.
+    let f = fixture();
+    let reproposal = || f.reproposal(3, &f.tip2, &f.tc2, f.leader(3));
+    for (clock, voted) in [
+        (f.b2.timestamp_ms - MAX_FUTURE_DRIFT_MS - 1, false),
+        (f.b2.timestamp_ms - MAX_FUTURE_DRIFT_MS, true),
+        (f.b2.timestamp_ms + MAX_PAST_DRIFT_MS + 1, true),
+        (f.b2.timestamp_ms + 24 * 3_600_000, true),
+    ] {
+        let out = f.replica().handle(Event::Proposal(reproposal()), clock);
+        assert_eq!(
+            vote_round(&out, &f.b2).is_some(),
+            voted,
+            "voter clock {clock}"
+        );
+    }
+    // A fresh round-3 block with the same timestamp, by contrast, is held to the past bound.
+    let nec = f.nec(3, 1);
+    let (b, p) = f.fresh3(
+        f.qc1.clone(),
+        2,
+        Some(FreshCert::Nec(nec)),
+        Some(f.tc2.clone()),
+    );
+    assert_eq!(b.timestamp_ms, f.b2.timestamp_ms);
+    let out = f.replica().handle(
+        Event::Proposal(p.clone()),
+        b.timestamp_ms + MAX_PAST_DRIFT_MS,
+    );
+    assert_eq!(
+        vote_round(&out, &b),
+        Some(Round(3)),
+        "30 s behind is on time"
+    );
+    let out = f
+        .replica()
+        .handle(Event::Proposal(p), b.timestamp_ms + MAX_PAST_DRIFT_MS + 1);
+    assert_eq!(vote_round(&out, &b), None, "a fresh block past the bound");
+}
+
+#[test]
 fn v3_a_reproposal_of_a_tip_with_an_unknown_parent_is_not_voted() {
     let f = fixture();
     let mut replica = core_as(&f.vset, 0);

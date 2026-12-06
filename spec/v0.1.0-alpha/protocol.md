@@ -158,8 +158,10 @@ TC, a validator votes for an accepted proposal of round `r` only when:
 - **V3.** The block's parent is known and its header is valid against it:
   height, monotonic timestamp and step bound always; for a fresh block the
   live window (not more than 5,000 ms ahead of, nor more than 30,000 ms
-  behind, the voter's clock); for a re-proposal only the future bound, because
-  it keeps its author's timestamp across backed-off rounds.
+  behind, the voter's clock, except that one full step after the parent is
+  never too early); for a re-proposal only the future bound, because it keeps
+  its author's timestamp across backed-off rounds. Clocks and chain time are
+  described in `docs/block-time.md`.
 - **V4.** The block's author was the leader of the block's own round after its
   parent, and its reconfiguration is authorized and admissible.
 - **V5.** The epoch-ending gate, evaluated at the proposal round `r`.

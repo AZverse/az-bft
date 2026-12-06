@@ -141,3 +141,77 @@ fn sync_replay_rejects_a_non_contiguous_height_without_partial_insertion() {
     assert!(commands.is_empty());
     assert!(!core.contains_block(&invalid_id));
 }
+
+fn proposed(commands: &[Command]) -> bool {
+    commands
+        .iter()
+        .any(|command| matches!(command, Command::Broadcast(ConsensusMessage::Proposal(_))))
+}
+
+#[test]
+fn proposer_abstains_exactly_past_its_future_bound() {
+    let anchor = ChainAnchorV2 {
+        height: 5,
+        timestamp_ms: 100_000,
+    };
+    // parent + 1 ms is the earliest legal timestamp: within the future bound of a clock 4_999 ms
+    // behind it, past the bound of one 5_000 ms behind.
+    let (_, mut core) = setup(2, anchor);
+    assert!(core
+        .proposal_build_context(Round(1), &core.high_qc().clone(), 95_000)
+        .is_none());
+    assert!(!proposed(&payload_ready(&mut core, vec![4], 95_000)));
+    let (_, mut core) = setup(2, anchor);
+    let commands = payload_ready(&mut core, vec![4], 95_001);
+    assert_eq!(
+        proposal_from(commands).inner.tip.block.timestamp_ms,
+        100_001
+    );
+}
+
+#[test]
+fn a_live_proposal_is_held_to_both_bounds_of_the_voters_clock_to_the_millisecond() {
+    let anchor = ChainAnchorV2 {
+        height: 5,
+        timestamp_ms: 100_000,
+    };
+    let (_, mut leader) = setup(2, anchor);
+    let proposal = proposal_from(payload_ready(&mut leader, vec![5], 100_001));
+    let block_id = proposal.inner.tip.block.id();
+    assert_eq!(proposal.inner.tip.block.timestamp_ms, 100_001);
+
+    // A voter clock behind the proposer: accepted up to 5 s behind.
+    for (clock, accepted) in [
+        (95_000, false),
+        (95_001, true),
+        // A voter clock ahead: accepted up to 30 s ahead.
+        (130_001, true),
+        (130_002, false),
+    ] {
+        let (_, mut receiver) = setup(2, anchor);
+        receiver.handle(Event::Proposal(proposal.clone()), clock);
+        assert_eq!(
+            receiver.contains_block(&block_id),
+            accepted,
+            "voter at {clock}"
+        );
+    }
+}
+
+#[test]
+fn a_stalled_chain_resumes_with_a_full_step_proposal_every_voter_accepts() {
+    // An hour without a block: the proposer advances one full step, which a voter takes even
+    // though it is far behind its clock.
+    let anchor = ChainAnchorV2 {
+        height: 5,
+        timestamp_ms: 100_000,
+    };
+    let now = 100_000 + 3_600_000;
+    let (_, mut leader) = setup(2, anchor);
+    let proposal = proposal_from(payload_ready(&mut leader, vec![6], now));
+    assert_eq!(proposal.inner.tip.block.timestamp_ms, 160_000);
+    let block_id = proposal.inner.tip.block.id();
+    let (_, mut receiver) = setup(2, anchor);
+    receiver.handle(Event::Proposal(proposal), now + 25_000);
+    assert!(receiver.contains_block(&block_id));
+}
