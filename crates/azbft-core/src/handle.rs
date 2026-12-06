@@ -153,6 +153,7 @@ impl ConsensusCore {
         if self.halted.is_some() {
             return Vec::new();
         }
+        self.clock_ms = Some(now);
         let before = self.safety_snapshot();
         let mut cmds = self.handle_inner(ev, now);
         if let Some(halt) = &self.halted {

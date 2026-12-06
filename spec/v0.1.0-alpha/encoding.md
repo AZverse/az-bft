@@ -148,6 +148,9 @@ disclosure.
 ## Header version
 
 Blocks in this specification use `header_version = 2`. Receivers reject other
-versions. Height must increment exactly; timestamps must increase, must not
-advance more than 60,000 ms from their parent, and on the live path must not be
-more than 5,000 ms ahead of the receiver wall clock.
+versions. Height must increment exactly; timestamps must increase and must not
+advance more than 60,000 ms from their parent. On the live path a timestamp
+must also not be more than 5,000 ms ahead of the receiver wall clock and, for a
+fresh proposal, not earlier than the receiver wall clock minus 30,000 ms or the
+parent timestamp plus 60,000 ms, whichever is earlier. Replay applies only the
+parent checks. See `docs/block-time.md`.

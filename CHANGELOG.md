@@ -5,6 +5,32 @@ Semantic Versioning for source releases, including prerelease identifiers.
 
 ## [Unreleased]
 
+### Block time and wall clocks (behaviour change: leader re-proposals)
+
+- A leader re-proposes a timeout certificate's tip only if the tip is within
+  the future bound of its own clock, as it would require to vote for it
+  (protocol deviation D10). Before, a leader holding the payload of a tip
+  stamped past that bound re-proposed it, every voter with an agreeing clock
+  refused it, and the round was lost; so was every later round whose
+  certificate still named the tip, until wall-clock time reached it (up to
+  55 s for a tip one full step after its parent). Now the leader takes the
+  no-endorsement path and proposes a fresh block in the same round. The core
+  keeps the clock of the last `handle` call for this (`clock_ms`); no wire or
+  API change.
+
+- `docs/block-time.md` states the clock assumption (more than two thirds of
+  the stake on clocks that agree within 5 s), the bounds it gives chain time
+  against wall-clock time (at most 5 s ahead, at most 30 s behind outside a
+  catch-up, no accumulation), what happens when clocks disagree, re-proposals
+  after view changes, and clock-free replay. It separates the consensus rules
+  from host operations.
+- The header-version text of the specification now states the past bound and
+  its catch-up allowance, which the code already enforced.
+- Tests cover each bound to the millisecond, the proposer's `ClockBehind`
+  path, catch-up after a stall, re-proposals against a skewed voter, and
+  multi-block runs with a drifting clock, extreme legal timestamps and half the
+  stake out of agreement.
+
 ### Execution-derived reconfiguration by default (API; behaviour change)
 
 - New `ReconfigAuthority`, set with `ConsensusCore::with_reconfig_authority`

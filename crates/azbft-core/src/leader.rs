@@ -9,8 +9,8 @@
 //! 2. it is a tip and this leader holds an NEC for `r`: propose a fresh block
 //!    on the tip's parent QC, justified by the NEC;
 //! 3. it is a tip this leader can re-propose (parent known, header valid,
-//!    author schedule, reconfiguration and epoch gate): re-propose it
-//!    unchanged;
+//!    within the future bound of its clock, author schedule, reconfiguration
+//!    and epoch gate): re-propose it unchanged;
 //! 4. otherwise: ask for no-endorsements with a [`RoundRecovery`], once, and
 //!    wait for an NEC or the tip's parent.
 //!
@@ -189,15 +189,32 @@ impl ConsensusCore {
 
     /// Whether this leader can re-propose `tip` in `round`: it holds the
     /// payload and would vote the re-proposal itself (known parent, valid
-    /// header, author schedule, reconfiguration, epoch gate).
+    /// header, within the future bound of its clock, author schedule,
+    /// reconfiguration, epoch gate).
     fn can_repropose(&self, round: Round, tip: &Tip) -> bool {
         let block = &tip.block;
         block.epoch == self.epoch
             && block.round < round
             && self.available.contains(&block.id())
             && self.tip_schedule_valid(tip)
+            && self.reproposal_on_time(block)
             && self.reconfig_admissible(block)
             && self.epoch_gate_allows(round, block)
+    }
+
+    /// Whether a re-proposal of `block` passes the voters' timestamp rule on
+    /// this leader's clock. A tip stamped beyond the future bound (its author's
+    /// clock was ahead) is refused by every voter whose clock agrees with the
+    /// leader's, in this round and in every later one whose certificate still
+    /// names it, until wall-clock time reaches it. Declining it sends the
+    /// leader to the no-endorsement path, which proposes a fresh block once
+    /// the validators that did not vote the tip answer. Without a clock (no
+    /// transition handled yet) the rule is not applied.
+    fn reproposal_on_time(&self, block: &Block) -> bool {
+        let (Some(now), Some(parent)) = (self.clock_ms, self.parent_anchor(block)) else {
+            return true;
+        };
+        validate_reproposed_block_header_v2(block, parent, now).is_ok()
     }
 
     /// The leader's decision for round `r` (see the module documentation).
