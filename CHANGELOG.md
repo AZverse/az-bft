@@ -5,6 +5,15 @@ Semantic Versioning for source releases, including prerelease identifiers.
 
 ## [Unreleased]
 
+### Pacemaker (behaviour change: round timer)
+
+- A node no longer counts its own expired rounds as an absent leader. Before,
+  a validator whose proposals were late (a slow payload or a slow round) let
+  three of its rounds expire, counted itself absent, and armed its own rounds
+  with a quarter of the timer, which made them more likely to expire again.
+  Other leaders' rounds are still shortened once those leaders are absent
+  (`ABSENT_LEADER_ROUNDS`). No wire or API change.
+
 ### Block time and wall clocks (behaviour change: leader re-proposals)
 
 - A leader re-proposes a timeout certificate's tip only if the tip is within

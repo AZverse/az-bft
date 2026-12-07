@@ -30,7 +30,8 @@ pub const MAX_BACKOFF_DOUBLINGS: u32 = 6;
 pub const UNBACKED_TIMEOUTS: u32 = 1;
 
 /// How many of its rounds a leader must let expire without a proposal before
-/// this node shortens the timer of its rounds.
+/// this node shortens the timer of its rounds. A node never counts itself: its
+/// own expired rounds are slow, not absent.
 ///
 /// A validator that is down still leads its share of rounds; each of them
 /// waits out the whole timer. With six validators and one down the chain
