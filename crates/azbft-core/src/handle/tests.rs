@@ -281,10 +281,14 @@ fn an_absent_leaders_round_gets_a_shorter_timer() {
     let (kps, vset) = validators();
     let mut core = core_as(&vset, 0);
     core.start();
+    let me = core.me();
     let mut silent: std::collections::BTreeMap<NodeId, u32> = Default::default();
     let mut checked = 0;
-    for round in 1..=16u64 {
-        *silent.entry(vset.leader(Round(round))).or_default() += 1;
+    for round in 1..=20u64 {
+        // This node never counts its own expired rounds.
+        if vset.leader(Round(round)) != me {
+            *silent.entry(vset.leader(Round(round))).or_default() += 1;
+        }
         // The re-armed timer fires again before the TC forms: the leader is
         // still counted once for the round.
         core.handle(Event::LocalTimeout(Round(round)), 0);
@@ -301,6 +305,44 @@ fn an_absent_leaders_round_gets_a_shorter_timer() {
     assert!(
         checked >= 4,
         "absent leaders' rounds were armed short {checked} times"
+    );
+}
+
+/// A node whose own rounds expire (its proposal was late, e.g.
+/// a slow payload) is not an absent leader to itself. Its rounds keep the full
+/// backed-off timer however many of them expire; the other leaders' rounds
+/// are still shortened once those leaders are absent.
+#[test]
+fn a_nodes_own_expired_rounds_never_shorten_its_timer() {
+    let (kps, vset) = validators();
+    let mut core = core_as(&vset, 0);
+    core.start();
+    let me = core.me();
+    let mut own_rounds = 0;
+    for round in 1..=24u64 {
+        // The re-armed timer fires again before the TC forms.
+        core.handle(Event::LocalTimeout(Round(round)), 0);
+        let out = time_out_round(&mut core, &kps, Round(round));
+        let next = Round(round + 1);
+        let armed = armed_timer(&out, next).expect("entering a round arms its timer");
+        if vset.leader(next) == me && round >= 7 {
+            // The backoff has reached its cap (6400 at base 100); this node has
+            // let well over ABSENT_LEADER_ROUNDS of its own rounds expire.
+            assert_eq!(armed, 6400, "own round {} keeps the full timer", next.0);
+            own_rounds += 1;
+        }
+    }
+    assert!(own_rounds >= 3, "checked {own_rounds} own rounds");
+    assert!(!core.pacemaker.is_absent(&me));
+    let other = vset
+        .members()
+        .iter()
+        .map(|m| m.node_id)
+        .find(|id| *id != me)
+        .unwrap();
+    assert!(
+        core.pacemaker.is_absent(&other),
+        "other leaders still count"
     );
 }
 

@@ -1091,10 +1091,14 @@ impl ConsensusCore {
         self.safety.mark_timeout(r);
         self.pacemaker.on_local_timeout(r);
         // Its leader's proposal never came: count the leader silent, once a round.
+        // Never this node: its own round expiring means its proposal was late
+        // (a slow payload, a slow round), not that it is absent, and counting
+        // it would quarter the timer of its own rounds exactly when they need
+        // more time.
         let leader = self.current_leader();
         if self.proposal_seen < r && self.silent_counted < r {
             self.silent_counted = r;
-            if let Some(leader) = leader {
+            if let Some(leader) = leader.filter(|leader| *leader != self.me) {
                 self.pacemaker.on_leader_silent(leader);
             }
         }
