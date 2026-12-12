@@ -5467,6 +5467,7 @@ fn a_verified_qc_for_an_unknown_block_becomes_the_high_qc() {
 }
 
 mod fill;
+mod superset_qc;
 mod tail_fork;
 mod tail_fork_rules;
 

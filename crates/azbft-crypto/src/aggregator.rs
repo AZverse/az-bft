@@ -78,6 +78,58 @@ pub fn aggregate(vset: &ValidatorSet, sigs: &[(NodeId, Vec<u8>)]) -> Option<BlsA
     Some(BlsAgg { agg_sig, signers })
 }
 
+/// Extend an existing canonical [`BlsAgg`] with additional verified signatures
+/// over the same message.
+///
+/// Entries naming a non-member, a member already named by `base.signers`, a
+/// repeated member in `extra`, or bytes that do not decode as a signature are
+/// skipped. When no new signature remains, `base` is returned unchanged.
+/// Returns `None` if `base.signers` is not canonical for `vset`, if
+/// `base.agg_sig` does not decode as a signature, or if aggregation fails.
+///
+/// Because BLS12-381 signature aggregation is abelian group addition and
+/// bitmaps are canonical, extending a quorum aggregate with late verified votes
+/// produces byte-identical output to aggregating all votes together.
+pub fn extend_aggregate(
+    vset: &ValidatorSet,
+    base: &BlsAgg,
+    extra: &[(NodeId, Vec<u8>)],
+) -> Option<BlsAgg> {
+    if !base.signers.is_canonical_for(vset.len()) {
+        return None;
+    }
+    let base_sig = BlsSignature::from_bytes(&base.agg_sig)?;
+    let mut new_indices = Vec::new();
+    let mut parsed = Vec::new();
+    for (id, bytes) in extra {
+        let Some(index) = vset.index_of(id) else {
+            continue;
+        };
+        if base.signers.contains(index) || new_indices.contains(&index) {
+            continue;
+        }
+        let Some(sig) = BlsSignature::from_bytes(bytes) else {
+            continue;
+        };
+        new_indices.push(index);
+        parsed.push(sig);
+    }
+    if new_indices.is_empty() {
+        return Some(base.clone());
+    }
+    let started = crate::perf::start();
+    let mut all_sigs = Vec::with_capacity(1 + parsed.len());
+    all_sigs.push(base_sig);
+    all_sigs.extend(parsed);
+    let agg_sig = aggregate_signatures(&all_sigs)?.to_bytes();
+    let signers = SignerBitmap::from_indices(
+        vset.len(),
+        base.signers.indices().into_iter().chain(new_indices),
+    )?;
+    crate::perf::record_qc_aggregate(started);
+    Some(BlsAgg { agg_sig, signers })
+}
+
 /// Public keys and total stake of the members a bitmap names.
 fn signer_keys(
     signers: &SignerBitmap,

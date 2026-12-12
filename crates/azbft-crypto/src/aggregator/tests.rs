@@ -801,3 +801,46 @@ fn a_timeout_cert_carries_its_highest_ranked_tip() {
         Err(AggError::Malformed("tip epoch"))
     );
 }
+
+#[test]
+fn extend_aggregate_matches_full_aggregate_and_skips_duplicates_and_junk() {
+    let (validators, vset) = setup(4);
+    let msg = Hash([77; 32]);
+    let all_votes = votes(&validators, &msg, 4);
+
+    // Base 3-of-4 quorum aggregate extended with the 4th (late) vote.
+    let base = aggregate(&vset, &all_votes[..3]).unwrap();
+    let extended = extend_aggregate(&vset, &base, &all_votes[3..]).unwrap();
+    let full = aggregate(&vset, &all_votes).unwrap();
+    assert_eq!(extended, full);
+    assert_eq!(extended.signers.indices(), vec![0, 1, 2, 3]);
+    assert!(verify_agg(&extended, &msg, Domain::Vote, &vset).is_ok());
+
+    // Already-present signers, repeated extra entries, non-members and bad
+    // encodings are skipped; when nothing new remains, `base` is returned as-is.
+    let mut noisy = vec![
+        all_votes[0].clone(),
+        all_votes[3].clone(),
+        all_votes[3].clone(),
+        (NodeId([0xee; 20]), vec![1; 96]),
+        (validators[3].node_id(), vec![0; 7]),
+    ];
+    assert_eq!(extend_aggregate(&vset, &base, &noisy).unwrap(), full);
+    noisy.retain(|(id, _)| *id != validators[3].node_id());
+    assert_eq!(extend_aggregate(&vset, &base, &noisy).unwrap(), base);
+
+    // Multi-signer extension on a larger set (5-of-7 + 2 late votes).
+    let (v7, vset7) = setup(7);
+    let votes7 = votes(&v7, &msg, 7);
+    let base7 = aggregate(&vset7, &votes7[..5]).unwrap();
+    let extended7 = extend_aggregate(&vset7, &base7, &votes7[5..]).unwrap();
+    assert_eq!(extended7, aggregate(&vset7, &votes7).unwrap());
+    assert!(verify_agg(&extended7, &msg, Domain::Vote, &vset7).is_ok());
+
+    // Non-canonical base bitmap fails closed.
+    let bad_base = BlsAgg {
+        signers: SignerBitmap::from_bytes(vec![0b0000_0111, 0]),
+        ..base
+    };
+    assert!(extend_aggregate(&vset, &bad_base, &all_votes[3..]).is_none());
+}

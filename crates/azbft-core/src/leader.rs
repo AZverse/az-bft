@@ -21,12 +21,85 @@
 use crate::command::{Command, ProposalBuildContext};
 use crate::event::LogicalTime;
 use crate::state::{CollectedSig, ConsensusCore};
-use azbft_crypto::aggregator::aggregate;
+use azbft_crypto::aggregator::{aggregate, extend_aggregate};
 use azbft_crypto::bls::BlsSignature;
 use azbft_crypto::domain::Domain;
 use azbft_types::*;
 
 impl ConsensusCore {
+    /// Build the superset QC for `base` by folding in any verified late votes
+    /// collected for `(base.round, base.block_id)` that are not yet named by
+    /// `base.agg.signers` (az-bft#25).
+    ///
+    /// Returns `base` unchanged when `base` is the genesis QC, has a
+    /// non-canonical bitmap, or has no additional verified votes.
+    pub fn superset_qc(&self, base: &QuorumCert) -> QuorumCert {
+        if base.round.0 == 0 || !base.agg.signers.is_canonical_for(self.vset.len()) {
+            return base.clone();
+        }
+        let Some(entries) = self.votes.get(&(base.round, base.block_id)) else {
+            return base.clone();
+        };
+        let extra: Vec<(NodeId, Vec<u8>)> = entries
+            .iter()
+            .filter(|e| {
+                e.verified
+                    && self
+                        .vset
+                        .index_of(&e.signer)
+                        .is_some_and(|idx| !base.agg.signers.contains(idx))
+            })
+            .map(|e| (e.signer, e.sig.clone()))
+            .collect();
+        if extra.is_empty() {
+            return base.clone();
+        }
+        match extend_aggregate(&self.vset, &base.agg, &extra) {
+            Some(agg) => QuorumCert {
+                block_id: base.block_id,
+                round: base.round,
+                agg,
+            },
+            None => base.clone(),
+        }
+    }
+
+    /// Whether waiting longer for late votes on `parent` cannot include any
+    /// additional validator in the superset QC (az-bft#25).
+    ///
+    /// Returns `true` for the genesis QC, when every member of the active
+    /// validator set is already present in `parent` or verified in collected
+    /// late votes, or when the only missing member is this node itself after
+    /// it has already left `parent.round` without voting for `parent` (so it
+    /// will never emit a vote for `parent`, and as proposer of the child block
+    /// it is already eligible as `parent_author`).
+    pub fn parent_votes_complete(&self, parent: &QuorumCert) -> bool {
+        if parent.round.0 == 0 || !parent.agg.signers.is_canonical_for(self.vset.len()) {
+            return true;
+        }
+        let votes = self.votes.get(&(parent.round, parent.block_id));
+        for (index, member) in self.vset.members().iter().enumerate() {
+            if parent.agg.signers.contains(index) {
+                continue;
+            }
+            if votes.is_some_and(|entries| {
+                entries
+                    .iter()
+                    .any(|e| e.verified && e.signer == member.node_id)
+            }) {
+                continue;
+            }
+            if member.node_id == self.me
+                && self.round > parent.round
+                && self.voted_in_round != Some((parent.round, parent.block_id))
+            {
+                continue;
+            }
+            return false;
+        }
+        true
+    }
+
     /// Freeze the signed header fields and exact parent token before an
     /// execution adapter is asked to prepare transaction bytes.
     pub fn proposal_build_context(
@@ -35,22 +108,29 @@ impl ConsensusCore {
         parent: &QuorumCert,
         now: LogicalTime,
     ) -> Option<ProposalBuildContext> {
+        let round_parent = self.round_parent(round);
+        let parent_matches = parent == &round_parent
+            || (parent.round.0 != 0
+                && parent.round == round_parent.round
+                && parent.block_id == round_parent.block_id
+                && self.round_tc(round).is_none()
+                && self.verified_qcs.contains(&blake3_id(parent)));
         if round != self.round
             || self.leader_after_parent(round, parent) != Some(self.me)
-            || parent != &self.round_parent(round)
+            || !parent_matches
         {
             return None;
         }
-        let parent_anchor = if parent.round.0 == 0 {
+        let parent_anchor = if round_parent.round.0 == 0 {
             self.chain_anchor
         } else {
-            ChainAnchorV2::from_block(self.tree.get(&parent.block_id)?)
+            ChainAnchorV2::from_block(self.tree.get(&round_parent.block_id)?)
         };
         let next_anchor = parent_anchor.next_for_proposal(now).ok()?;
         Some(ProposalBuildContext {
             epoch: self.epoch,
             round,
-            parent: parent.clone(),
+            parent: round_parent,
             height: next_anchor.height,
             timestamp_ms: next_anchor.timestamp_ms,
             proposer: self.me,
@@ -101,23 +181,33 @@ impl ConsensusCore {
         let mut out = Vec::new();
         // An async Prepare result is stale as soon as epoch, round, leader or
         // the round's parent changes. It must never attach to newer state.
+        // A verified parent QC whose `(round, block_id)` still matches the
+        // current consecutive `round_parent` remains valid even if a peer
+        // delivered a superset QC in the meantime (az-bft#25).
+        let round_parent = self.round_parent(context.round);
+        let parent_matches = context.parent == round_parent
+            || (context.parent.round.0 != 0
+                && context.parent.round == round_parent.round
+                && context.parent.block_id == round_parent.block_id
+                && self.round_tc(context.round).is_none()
+                && self.qc_verified(&context.parent));
         if context.epoch != self.epoch
             || context.round != self.round
-            || self.leader_after_parent(context.round, &context.parent) != Some(self.me)
+            || self.leader_after_parent(context.round, &round_parent) != Some(self.me)
             || context.proposer != self.me
-            || context.parent != self.round_parent(context.round)
+            || !parent_matches
             || !self.safety.may_propose(context.round)
         {
             return out;
         }
-        let Some((fresh, last_round_tc)) = self.fresh_justification(context.round, &context.parent)
+        let Some((fresh, last_round_tc)) = self.fresh_justification(context.round, &round_parent)
         else {
             return out;
         };
-        let parent_anchor = if context.parent.round.0 == 0 {
+        let parent_anchor = if round_parent.round.0 == 0 {
             self.chain_anchor
         } else {
-            let Some(parent) = self.tree.get(&context.parent.block_id) else {
+            let Some(parent) = self.tree.get(&round_parent.block_id) else {
                 return out;
             };
             ChainAnchorV2::from_block(parent)
@@ -133,13 +223,35 @@ impl ConsensusCore {
         {
             self.pending_reconfig = None;
         }
+        // For consecutive fresh blocks, fold any late verified votes collected
+        // before proposing into a superset parent QC so healthy slower voters
+        // are not treated as absent under skip-absent schedules (az-bft#25).
+        let parent_qc = if last_round_tc.is_none() && round_parent.round.0 != 0 {
+            let base = if context.parent.agg.signers.count() > round_parent.agg.signers.count() {
+                &context.parent
+            } else {
+                &round_parent
+            };
+            self.superset_qc(base)
+        } else {
+            round_parent.clone()
+        };
+        if parent_qc.round.0 != 0 && parent_qc != round_parent {
+            self.remember_verified_qc(&parent_qc);
+            if parent_qc.round == self.high_qc.round
+                && parent_qc.block_id == self.high_qc.block_id
+                && parent_qc.agg.signers.count() > self.high_qc.agg.signers.count()
+            {
+                self.high_qc = parent_qc.clone();
+            }
+        }
         let block = Block {
             header_version: BLOCK_HEADER_VERSION_V2,
             height: context.height,
             timestamp_ms: context.timestamp_ms,
             epoch: self.epoch,
             round: context.round,
-            parent_qc: context.parent.clone(),
+            parent_qc,
             payload_hash: blake3_id(&payload),
             author: self.me,
             // Before certification this carries a staged request. Afterwards
