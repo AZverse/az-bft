@@ -5,6 +5,27 @@ Semantic Versioning for source releases, including prerelease identifiers.
 
 ## [Unreleased]
 
+### Late vote collection and superset parent QCs (behaviour change; additive API)
+
+- `ConsensusCore::on_vote` now continues accepting and verifying valid late
+  votes for the current `high_qc` after quorum has formed, without mutating
+  `high_qc` or emitting extra `Command::Persist` writes. When the next leader
+  builds a consecutive fresh proposal in `on_payload_ready`, it folds all
+  verified late votes collected up to that point into a superset `parent_qc`
+  via `azbft_crypto::aggregator::extend_aggregate`. `process_qc` adopts a
+  same-round QC for the same block only when it has strictly more signers, so
+  a superset `high_qc` is never downgraded back to a smaller quorum subset.
+- Added read-only helpers `ConsensusCore::superset_qc` and
+  `ConsensusCore::parent_votes_complete` so hosts can pair late-vote collection
+  with a bounded proposal grace wait (exiting early once all remaining
+  validators' votes arrive, without waiting for self after leaving the parent
+  round). Fixes healthy slower voters being treated as absent under
+  `stake_weighted_skip_absent_parent` (az-bft#25). Wire-compatible and rolling-
+  upgrade safe; no genesis or executor changes required.
+- Regenerated the deterministic devnet finality fixtures
+  (`fixtures/v0.1.0-alpha/finality-{valid,invalid-qc}.azbft` and `BLAKE3SUMS`)
+  because same-tick 4th votes in the devnet now enter the emitted superset QCs.
+
 ### Pacemaker (behaviour change: round timer)
 
 - A node no longer counts its own expired rounds as an absent leader. Before,

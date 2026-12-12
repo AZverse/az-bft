@@ -393,15 +393,24 @@ impl ConsensusCore {
             }
         }
 
-        // (2) adopt as high_qc if it is at least as high. `>=` (not `>`) so a
-        //     QC at the same round as the current high_qc — e.g. re-derived
-        //     from a fresh proposal — is idempotently kept. The high QC is
-        //     persisted with the block it certifies, when held.
-        if qc.round >= self.high_qc.round {
-            if *qc != self.high_qc || self.high_qc_block.is_none() {
-                self.high_qc_block = self.tree.get(&qc.block_id).cloned();
-            }
+        // (2) adopt as high_qc if strictly higher, or at the same round when
+        //     it names a different block or strictly more signers (superset QC,
+        //     az-bft#25). Never downgrade a superset high_qc back to a smaller
+        //     quorum subset, and avoid churning SafetySnapshot on equal-size
+        //     re-deliveries. The high QC is persisted with the block it
+        //     certifies, when held.
+        let replace_high_qc = qc.round > self.high_qc.round
+            || (qc.round == self.high_qc.round
+                && (qc.block_id != self.high_qc.block_id
+                    || qc.agg.signers.count() > self.high_qc.agg.signers.count()));
+        if replace_high_qc {
+            self.high_qc_block = self.tree.get(&qc.block_id).cloned();
             self.high_qc = qc.clone();
+        } else if qc.round == self.high_qc.round
+            && qc.block_id == self.high_qc.block_id
+            && self.high_qc_block.is_none()
+        {
+            self.high_qc_block = self.tree.get(&qc.block_id).cloned();
         }
         // A tip is reported only while above the high QC.
         if self
@@ -964,7 +973,13 @@ impl ConsensusCore {
             }
         }
         let key = (vote.round, vote.block_id);
-        if self.qc_formed.contains_key(&key) {
+        let for_high_qc = vote.round.0 != 0
+            && vote.round == self.high_qc.round
+            && vote.block_id == self.high_qc.block_id;
+        if self.qc_formed.contains_key(&key) || for_high_qc {
+            if for_high_qc {
+                self.collect_late_vote(key, &vote, sv.sig);
+            }
             return out;
         }
         let msg = self.vote_message(&vote.block_id, vote.round);
@@ -1014,6 +1029,49 @@ impl ConsensusCore {
         }
         self.votes.insert(key, entry);
         out
+    }
+
+    /// Record a valid late vote for the current `high_qc` so the next proposal
+    /// extending it can carry a superset QC (az-bft#25).
+    ///
+    /// Bounded to the single active `(high_qc.round, high_qc.block_id)` and to
+    /// members not yet present in `high_qc` or already verified in `votes`, so
+    /// duplicate and stale votes do zero cryptographic work and late votes
+    /// never mutate `high_qc` or trigger `Command::Persist`.
+    fn collect_late_vote(&mut self, key: (Round, Hash), vote: &Vote, sig: Vec<u8>) {
+        let Some(index) = self.vset.index_of(&vote.voter) else {
+            return;
+        };
+        if self.high_qc.agg.signers.is_canonical_for(self.vset.len())
+            && self.high_qc.agg.signers.contains(index)
+        {
+            return;
+        }
+        if self
+            .votes
+            .get(&key)
+            .is_some_and(|entry| entry.iter().any(|e| e.signer == vote.voter && e.verified))
+        {
+            return;
+        }
+        if !self.vote_sig_valid(vote, &sig) {
+            return;
+        }
+        let entry = self.votes.entry(key).or_default();
+        match entry.iter().position(|e| e.signer == vote.voter) {
+            Some(i) => {
+                entry[i] = CollectedSig {
+                    signer: vote.voter,
+                    sig,
+                    verified: true,
+                };
+            }
+            None => entry.push(CollectedSig {
+                signer: vote.voter,
+                sig,
+                verified: true,
+            }),
+        }
     }
 
     /// This node's signed timeout for `round`, reporting its current high
