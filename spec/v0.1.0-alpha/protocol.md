@@ -5,7 +5,10 @@
 Consensus runs within an epoch identified by `u64`. A validator member contains
 its `NodeId`, secp256k1 public key, optional BLS12-381 public key and
 proof-of-possession, and `u64` stake. Members are sorted by `NodeId` and
-deduplicated. The quorum threshold is:
+deduplicated. The encoded member list must already be in strictly increasing
+order. Its total stake `W` must fit in `u64`; the sum is checked at set
+construction and decoding and is not a separate serialized field. The quorum
+threshold is:
 
 ```text
 quorum(W) = floor(2 * W / 3) + 1
@@ -189,7 +192,9 @@ whose vote key is not its registered key, emits no vote, timeout or proposal.
 Collectors may verify vote, timeout and no-endorsement signatures
 optimistically: collected signatures are verified together when their stake
 reaches a threshold, and invalid ones are dropped. Only verified signatures
-count toward a threshold or enter a certificate.
+count toward a threshold or enter a certificate. A different no-endorsement
+signature for the same sender and statement can replace an unsettled entry
+only after individual verification. Each sender still counts at most once.
 
 A verified QC may update `high_qc` (dropping a high tip it reaches), finalize
 blocks and advance the local round to at least `qc.round + 1`. An unverified

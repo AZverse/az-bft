@@ -289,22 +289,31 @@ impl ConsensusCore {
                 Vec::new()
             }
             Event::SyncApply { blocks, commit_qc } => {
-                if blocks.iter().any(|b| b.epoch != self.epoch) {
+                // A host may deliver just a QC. For a page, require one
+                // contiguous chain ending in that QC, before admitting any
+                // block as available or interpreting it as certified history.
+                if blocks.iter().any(|b| b.epoch != self.epoch)
+                    || blocks.last().is_some_and(|tip| {
+                        commit_qc.block_id != tip.id() || commit_qc.round < tip.round
+                    })
+                    || !self.qc_or_genesis_verified(&commit_qc)
+                {
                     return Vec::new();
                 }
-                let mut replay_anchors = std::collections::BTreeMap::new();
+                let mut previous: Option<&Block> = None;
                 for block in &blocks {
-                    let parent_anchor = if block.parent_qc.round.0 == 0 {
-                        self.tree.root().is_none().then_some(self.chain_anchor)
+                    let qc = &block.parent_qc;
+                    if block.round <= qc.round || !self.qc_or_genesis_verified(qc) {
+                        return Vec::new();
+                    }
+                    let parent_anchor = if qc.round.0 == 0 {
+                        (previous.is_none() && self.tree.root().is_none())
+                            .then_some(self.chain_anchor)
                     } else {
-                        replay_anchors
-                            .get(&block.parent_qc.block_id)
-                            .copied()
-                            .or_else(|| {
-                                self.tree
-                                    .get(&block.parent_qc.block_id)
-                                    .map(ChainAnchorV2::from_block)
-                            })
+                        previous
+                            .or_else(|| self.tree.get(&qc.block_id))
+                            .filter(|p| p.id() == qc.block_id && qc.round >= p.round)
+                            .map(ChainAnchorV2::from_block)
                     };
                     let Some(parent_anchor) = parent_anchor else {
                         return Vec::new();
@@ -312,11 +321,11 @@ impl ConsensusCore {
                     if validate_block_header_v2(block, parent_anchor, None).is_err() {
                         return Vec::new();
                     }
-                    replay_anchors.insert(block.id(), ChainAnchorV2::from_block(block));
+                    previous = Some(block);
                 }
                 // The segment is certified history: each block connects through
-                // the same checks as a fetched block (the host has verified
-                // the certificates); a chain-determined failure stops the core.
+                // the same checks as a fetched block. A chain-determined
+                // failure stops the core.
                 let mut out = Vec::new();
                 let mut inserted = Vec::new();
                 for b in blocks {

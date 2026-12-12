@@ -22,7 +22,7 @@ use crate::command::{Command, ProposalBuildContext};
 use crate::event::LogicalTime;
 use crate::state::{CollectedSig, ConsensusCore};
 use azbft_crypto::aggregator::{aggregate, extend_aggregate};
-use azbft_crypto::bls::BlsSignature;
+use azbft_crypto::bls::{bls_verify, BlsSignature};
 use azbft_crypto::domain::Domain;
 use azbft_types::*;
 
@@ -514,19 +514,31 @@ impl ConsensusCore {
         {
             return out;
         }
-        if self.bls_key_of(&ne.sender).is_none() || BlsSignature::from_bytes(&sne.sig).is_none() {
+        let (Some(pk), Some(sig)) = (
+            self.bls_key_of(&ne.sender),
+            BlsSignature::from_bytes(&sne.sig),
+        ) else {
             return out;
-        }
+        };
+        let digest = no_endorsement_digest(&self.chain, &msg);
         let key = (r, msg);
         let mut entries = self.no_endorsements.remove(&key).unwrap_or_default();
-        if !entries.iter().any(|e| e.signer == ne.sender) {
-            entries.push(CollectedSig {
+        // As for votes, keep one entry per signer. Never displace verified
+        // material or replace an unsettled entry without checking the retry.
+        match entries.iter_mut().find(|e| e.signer == ne.sender) {
+            Some(entry) if entry.verified || entry.sig == sne.sig => {}
+            Some(entry) => {
+                if bls_verify(Domain::NoEndorsement, &digest.0, &sig, &pk) {
+                    entry.sig = sne.sig;
+                    entry.verified = true;
+                }
+            }
+            None => entries.push(CollectedSig {
                 signer: ne.sender,
                 sig: sne.sig,
                 verified: false,
-            });
+            }),
         }
-        let digest = no_endorsement_digest(&self.chain, &msg);
         let quorum = self.vset.quorum();
         if self.stake_of_entries(entries.iter().map(|e| &e.signer)) >= quorum {
             self.settle_same_message(Domain::NoEndorsement, &digest, &mut entries);

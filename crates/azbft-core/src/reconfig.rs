@@ -148,7 +148,7 @@ pub fn verify_checkpoint_epoch_chain(
 }
 
 /// Verifies a boundary checkpoint and returns the state from the authenticated
-/// epoch-change chain. An epoch-zero proof retains the legacy verification path.
+/// epoch-change chain. An epoch-zero proof must precede the first handoff.
 pub fn verify_checkpoint_recovery_state(
     chain: &Hash,
     cp: &Checkpoint,
@@ -172,7 +172,11 @@ pub fn verify_checkpoint_recovery_state(
         {
             return None;
         }
-    } else if !verify_commit_cert(chain, &cp.commit_cert, genesis_vset) {
+    } else if cp.commit_cert.block.epoch != 0
+        || cp.commit_cert.child.epoch != 0
+        || cp.commit_cert.block.reconfig.is_some()
+        || !verify_commit_cert(chain, &cp.commit_cert, genesis_vset)
+    {
         return None;
     }
 
@@ -534,6 +538,48 @@ mod tests {
         assert!(verify_checkpoint(&CHAIN, &cp, &genesis_vset, &chain));
         assert_eq!(cp.epoch, 3);
         assert_eq!(&cp.validator_set, chain.last().unwrap().next_set());
+    }
+
+    #[test]
+    fn epoch_zero_checkpoint_ends_before_the_first_handoff() {
+        let (genesis, chain, mut cp) = build_chain(1);
+        assert!(verify_checkpoint(&CHAIN, &cp, &genesis, &chain));
+        cp.epoch = 0;
+        cp.validator_set = genesis.clone();
+        assert!(verify_checkpoint_recovery_state(&CHAIN, &cp, &genesis, &[]).is_none());
+    }
+
+    #[test]
+    fn epoch_zero_checkpoint_requires_both_certified_blocks_in_epoch_zero() {
+        let (keys, genesis) = validators();
+        let checkpoint = |block_epoch, child_epoch| {
+            let (ecc, _) = valid_ecc(0, 5);
+            let mut block = ecc.reconfig_block;
+            block.reconfig = None;
+            block.epoch = block_epoch;
+            let mut child = ecc.child_block;
+            child.epoch = child_epoch;
+            child.height = block.height + 1;
+            child.timestamp_ms = block.timestamp_ms + 1;
+            child.parent_qc = qc_over_in(block_epoch, block.id(), block.round, &keys);
+            let commit_qc = qc_over_in(child_epoch, child.id(), child.round, &keys);
+            Checkpoint {
+                height: block.height,
+                chain_anchor: ChainAnchorV2::from_block(&block),
+                epoch: 0,
+                validator_set: genesis.clone(),
+                commit_cert: CommitCert {
+                    block,
+                    child,
+                    commit_qc,
+                },
+            }
+        };
+        assert!(verify_checkpoint(&CHAIN, &checkpoint(0, 0), &genesis, &[]));
+        for (block, child) in [(1, 1), (0, 1), (1, 0)] {
+            let cp = checkpoint(block, child);
+            assert!(!verify_checkpoint(&CHAIN, &cp, &genesis, &[]));
+        }
     }
 
     #[test]

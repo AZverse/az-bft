@@ -887,6 +887,71 @@ fn the_leader_reproposes_a_tip_it_holds_and_records_the_round() {
 }
 
 #[test]
+fn a_verified_retry_replaces_an_unsettled_no_endorsement_once() {
+    let f = fixture();
+    let me = (0..4)
+        .find(|i| f.kps[*i].node_id() == f.vset.leader(Round(3)))
+        .unwrap();
+    let mut leader = core_as(&f.vset, me);
+    leader.restore_uncommitted_block(&f.b1).unwrap();
+    let mut out = Vec::new();
+    assert!(leader.process_qc(&f.qc1, &mut out));
+    leader.process_tc(&f.tc2, &mut out);
+
+    let msg = NoEndorsement {
+        epoch: 0,
+        round: Round(3),
+        tip_qc_round: Round(1),
+    };
+    let key = (msg.round, msg);
+    let vote = |k: &Kp| {
+        Event::NoEndorsement(Signed {
+            inner: NoEndorsementVote {
+                msg,
+                sender: k.node_id(),
+            },
+            sig: k.sign(
+                Domain::NoEndorsement,
+                &no_endorsement_digest(&CHAIN, &msg).0,
+            ),
+        })
+    };
+    // Pre-seed an unsettled entry; the sender's valid retry must still count.
+    leader.no_endorsements.insert(
+        key,
+        vec![crate::state::CollectedSig {
+            signer: f.kps[0].node_id(),
+            sig: vec![],
+            verified: false,
+        }],
+    );
+    // An unrelated signature must not mark the entry verified.
+    let mut unrelated = vote(&f.kps[0]);
+    if let Event::NoEndorsement(ne) = &mut unrelated {
+        ne.sig = f.kps[0].sign(
+            Domain::Vote,
+            &vote_digest(&CHAIN, 0, &f.b1.id(), Round(1)).0,
+        );
+    }
+    leader.handle(unrelated, NOW);
+    assert!(!leader.no_endorsements[&key][0].verified);
+    assert!(leader.no_endorsements[&key][0].sig.is_empty());
+    for _ in 0..2 {
+        leader.handle(vote(&f.kps[0]), NOW);
+        let entries = &leader.no_endorsements[&key];
+        assert_eq!(entries.len(), 1);
+        assert!(entries[0].verified);
+    }
+    leader.handle(vote(&f.kps[1]), NOW);
+    assert!(leader.nec.is_none());
+    let out = leader.handle(vote(&f.kps[2]), NOW);
+    assert!(out
+        .iter()
+        .any(|c| matches!(c, Command::CreatePayload { .. })));
+    assert_eq!(leader.nec.as_ref().unwrap().msg, msg);
+}
+
+#[test]
 fn a_leader_without_the_tips_payload_asks_for_no_endorsements_then_proposes_with_the_nec() {
     let f = fixture();
     let me = (0..4)
