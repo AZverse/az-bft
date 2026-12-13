@@ -5,6 +5,29 @@ Semantic Versioning for source releases, including prerelease identifiers.
 
 ## [Unreleased]
 
+### Retry, checkpoint, stake-total and sync-segment invariants (behaviour change; additive API)
+
+- No-endorsement collection keeps one entry per signer, as votes do. A second,
+  different message from a signer whose entry is still unverified is verified
+  on arrival and replaces the entry only when valid, so an unverified entry
+  cannot hold a signer's slot against its own valid retry.
+- `verify_checkpoint_recovery_state` accepts an epoch-zero proof only when both
+  certified blocks are in epoch 0 and the certified block carries no
+  reconfiguration, i.e. before the first handoff. Later checkpoints must use the
+  authenticated epoch-change chain.
+- `ValidatorSet` checks that the total stake fits `Stake` at construction and
+  when decoding, and caches it, so quorum and weighted leader selection use the
+  same representable sum. Decoding also refuses members that are not strictly
+  ordered by `NodeId` (duplicates included) instead of reordering a signed
+  bitmap's indices. The cached total is not on the wire: canonical encodings are
+  unchanged. Added `ValidatorSet::try_new_members` for externally supplied
+  members; `new_members` now panics on a total above `Stake::MAX`.
+- `Event::SyncApply` checks the segment itself before inserting any block: all
+  blocks in the current epoch, one contiguous chain whose last block is the one
+  `commit_qc` certifies, every parent QC and `commit_qc` verified. An empty
+  segment still delivers only the QC. Hosts that already verify segments are
+  unaffected; a malformed segment is refused without changing core state.
+
 ### Late vote collection and superset parent QCs (behaviour change; additive API)
 
 - `ConsensusCore::on_vote` now continues accepting and verifying valid late
