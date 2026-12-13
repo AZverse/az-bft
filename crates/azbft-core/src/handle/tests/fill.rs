@@ -37,6 +37,57 @@ fn qc_of(kps: &[Kp], block: &Block) -> QuorumCert {
     qc_over(block.id(), block.round, kps)
 }
 
+#[test]
+fn sync_page_and_certificate_are_admitted_as_one_unit() {
+    let (kps, vset) = validators();
+    let mut core = core_as(&vset, 0);
+    let chain = certified_chain(&kps, &vset, 3);
+    let tip = &chain[2];
+    // A stale page boundary must leave the entire prefix available for a clean retry.
+    let before = core.high_qc().clone();
+    let out = core.handle(
+        Event::SyncApply {
+            blocks: chain.clone(),
+            commit_qc: qc_of(&kps, &chain[1]),
+        },
+        0,
+    );
+    assert!(out.is_empty());
+    assert_eq!(core.high_qc(), &before);
+    assert!(chain.iter().all(|b| !core.contains_block(&b.id())));
+
+    let out = core.handle(
+        Event::SyncApply {
+            blocks: chain.clone(),
+            commit_qc: qc_of(&kps, tip),
+        },
+        1,
+    );
+    assert!(out.iter().any(|c| matches!(c, Command::Commit(_))));
+    assert_eq!(core.high_qc().block_id, tip.id());
+}
+
+#[test]
+fn sync_requires_a_certificate_for_each_link_before_insertion() {
+    let (kps, vset) = validators();
+    for terminal in [false, true] {
+        let mut core = core_as(&vset, 0);
+        let mut blocks = certified_chain(&kps, &vset, 2);
+        if !terminal {
+            blocks[1].parent_qc.agg = QuorumCert::genesis().agg;
+        }
+        let mut commit_qc = qc_of(&kps, &blocks[1]);
+        if terminal {
+            commit_qc.agg = QuorumCert::genesis().agg;
+        }
+        let first = blocks[0].id();
+        let out = core.handle(Event::SyncApply { blocks, commit_qc }, 0);
+        assert!(!core.contains_block(&first));
+        assert!(out.is_empty());
+        assert_eq!(core.high_qc(), &QuorumCert::genesis());
+    }
+}
+
 /// `blocks[to]` down to `blocks[from]`, child first.
 fn page(blocks: &[Block], to: usize, from: usize) -> Vec<Block> {
     blocks[from..=to].iter().rev().cloned().collect()

@@ -47,8 +47,9 @@ pub enum Event {
     /// is ignored until the host has set
     /// [`ConsensusCore::set_execution_reconfig_from`](crate::ConsensusCore::set_execution_reconfig_from).
     RequestExecutionReconfig(ValidatorSet),
-    /// Applies an already verified committed chain segment through the normal
-    /// QC-processing path.
+    /// Applies a host-verified committed chain segment through the normal
+    /// QC-processing path. The core also checks the segment's links and
+    /// certificates before insertion. An empty segment delivers only the QC.
     SyncApply {
         blocks: Vec<Block>,
         commit_qc: QuorumCert,

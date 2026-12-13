@@ -83,6 +83,12 @@ The checkpoint's height and chain anchor must equal its certified block. The
 final validator set must equal the set derived by the epoch-change chain. A
 failure at any step rejects the checkpoint; it does not create a new trust root.
 
+For a boundary checkpoint the commit certificate must equal the final
+epoch-change certificate's block, child and QC. A checkpoint without a
+handoff is restricted to epoch zero: both certified blocks are in epoch
+zero and the committed block does not reconfigure. The first committed
+reconfiguration belongs to the epoch-one checkpoint.
+
 ## Reconfiguration
 
 The core runs under one reconfiguration authority, a chain constant.

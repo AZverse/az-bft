@@ -399,10 +399,10 @@ fn late_vote_after_qc_formed_still_detects_equivocation() {
 
 #[derive(Clone, Debug)]
 enum SimEvent {
-    Msg(ConsensusMessage),
+    Msg(Box<ConsensusMessage>),
     Timeout(Round),
     PayloadGrace {
-        context: ProposalBuildContext,
+        context: Box<ProposalBuildContext>,
         payload: Vec<u8>,
     },
 }
@@ -479,7 +479,7 @@ fn run_slow_voter_sim(
                             continue;
                         }
                         let d = if to == from { 0 } else { net_delay };
-                        push(now + d, to, SimEvent::Msg(msg.clone()), q, store);
+                        push(now + d, to, SimEvent::Msg(Box::new(msg.clone())), q, store);
                     }
                 }
                 Command::Send(target, msg) => {
@@ -493,7 +493,13 @@ fn run_slow_voter_sim(
                         0
                     };
                     let net = if to == from { 0 } else { 1 };
-                    push(now + net + extra, to, SimEvent::Msg(msg), q, store);
+                    push(
+                        now + net + extra,
+                        to,
+                        SimEvent::Msg(Box::new(msg)),
+                        q,
+                        store,
+                    );
                 }
                 Command::SetTimer(r, d) => {
                     push(now + d, from, SimEvent::Timeout(r), q, store);
@@ -514,7 +520,10 @@ fn run_slow_voter_sim(
                         push(
                             deadline,
                             from,
-                            SimEvent::PayloadGrace { context, payload },
+                            SimEvent::PayloadGrace {
+                                context: Box::new(context),
+                                payload,
+                            },
                             q,
                             store,
                         );
@@ -522,7 +531,10 @@ fn run_slow_voter_sim(
                         push(
                             now,
                             from,
-                            SimEvent::PayloadGrace { context, payload },
+                            SimEvent::PayloadGrace {
+                                context: Box::new(context),
+                                payload,
+                            },
                             q,
                             store,
                         );
@@ -563,6 +575,7 @@ fn run_slow_voter_sim(
         let ev = events[ev_id].clone();
         let out = match ev {
             SimEvent::Msg(m) => {
+                let m = *m;
                 let is_vote = matches!(m, ConsensusMessage::Vote(_));
                 let mut cmds = cores[node].handle(consensus_event(m), now);
                 // Early exit: as soon as all remaining votes arrive, release
@@ -592,6 +605,7 @@ fn run_slow_voter_sim(
                 cores[node].handle(Event::LocalTimeout(r), now)
             }
             SimEvent::PayloadGrace { context, payload } => {
+                let context = *context;
                 if let Some((held_ctx, _, _)) = &held_grace[node] {
                     if held_ctx.round == context.round && held_ctx.parent == context.parent {
                         held_grace[node] = None;

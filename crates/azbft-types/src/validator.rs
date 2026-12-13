@@ -61,9 +61,29 @@ impl Member {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize)]
 pub struct ValidatorSet {
     members: Vec<Member>, // invariant: sorted by NodeId, deduped
+    // Derived from the immutable members on admission, never an input to the wire format.
+    #[borsh(skip)]
+    total_stake: Stake,
+}
+
+impl BorshDeserialize for ValidatorSet {
+    fn deserialize_reader<R: borsh::io::Read>(reader: &mut R) -> borsh::io::Result<Self> {
+        let members = Vec::<Member>::deserialize_reader(reader)?;
+        // Do not reorder a signed bitmap's member indices during decoding.
+        if !members
+            .windows(2)
+            .all(|pair| pair[0].node_id < pair[1].node_id)
+        {
+            return Err(borsh::io::Error::new(
+                borsh::io::ErrorKind::InvalidData,
+                "validator members must be strictly ordered",
+            ));
+        }
+        Self::with_checked_total(members)
+    }
 }
 
 impl ValidatorSet {
@@ -71,6 +91,7 @@ impl ValidatorSet {
     /// columns** (secp-only members). This keeps the secp-compatible baseline call signature, so
     /// secp-default networks and every existing test compile unchanged. Use
     /// [`ValidatorSet::new_members`] to register BLS keys.
+    /// As for [`Self::new_members`], the total stake must fit in [`Stake`].
     pub fn new(members: Vec<(NodeId, PubKeyBytes, Stake)>) -> Self {
         Self::new_members(
             members
@@ -79,12 +100,33 @@ impl ValidatorSet {
                 .collect(),
         )
     }
-    /// Build a set from full dual-key [`Member`]s (BLS wire format). Sorts by NodeId
-    /// and dedups (invariant).
-    pub fn new_members(mut members: Vec<Member>) -> Self {
+    /// Build from trusted members. Panics if the total stake exceeds [`Stake::MAX`].
+    /// Use [`Self::try_new_members`] for configuration or externally supplied members.
+    pub fn new_members(members: Vec<Member>) -> Self {
+        Self::try_new_members(members).expect("validator set total stake must fit in Stake")
+    }
+
+    /// Sort and deduplicate by NodeId, then check the total before admitting the set.
+    pub fn try_new_members(mut members: Vec<Member>) -> borsh::io::Result<Self> {
         members.sort_by_key(|m| m.node_id);
         members.dedup_by(|a, b| a.node_id == b.node_id);
-        Self { members }
+        Self::with_checked_total(members)
+    }
+
+    fn with_checked_total(members: Vec<Member>) -> borsh::io::Result<Self> {
+        let total_stake = members
+            .iter()
+            .try_fold(0_u64, |sum, member| sum.checked_add(member.stake))
+            .ok_or_else(|| {
+                borsh::io::Error::new(
+                    borsh::io::ErrorKind::InvalidData,
+                    "validator set total stake exceeds Stake::MAX",
+                )
+            })?;
+        Ok(Self {
+            members,
+            total_stake,
+        })
     }
     pub fn members(&self) -> &[Member] {
         &self.members
@@ -96,7 +138,7 @@ impl ValidatorSet {
         self.members.is_empty()
     }
     pub fn total_stake(&self) -> Stake {
-        self.members.iter().map(|m| m.stake).sum()
+        self.total_stake
     }
     /// 2f+1 by stake: floor(2*total/3) + 1. Computed in u128 so `2 * total` cannot
     /// overflow at wei-scale stake — a validly-loaded vset's `total_stake()` can
@@ -195,7 +237,7 @@ impl ValidatorSet {
     /// borsh-ordered `members` are identical on every node ⇒ every node picks the SAME
     /// leader (a mismatch would fork). All-zero stake degenerates to round-robin.
     pub fn leader_weighted(&self, round: Round) -> NodeId {
-        let total: u128 = self.members.iter().map(|m| m.stake as u128).sum();
+        let total = u128::from(self.total_stake());
         if total == 0 {
             return self.leader(round);
         }
@@ -433,6 +475,43 @@ mod tests {
         assert_eq!(v.quorum(), 3);
         assert_eq!(v.total_stake(), 4);
     }
+
+    #[test]
+    fn decoded_stake_total_must_fit_the_quorum_unit() {
+        let limit = vs_staked(&[u64::MAX - 1, 1]);
+        let bytes = borsh::to_vec(limit.members()).unwrap();
+        let decoded = borsh::from_slice::<ValidatorSet>(&bytes).unwrap();
+        assert_eq!(borsh::to_vec(&decoded).unwrap(), bytes);
+        assert_eq!(decoded.total_stake(), u64::MAX);
+        assert_eq!(
+            u128::from(decoded.quorum()),
+            2 * u128::from(u64::MAX) / 3 + 1
+        );
+
+        let mut members = limit.members().to_vec();
+        members[1].stake += 1;
+        let bytes = borsh::to_vec(&members).unwrap();
+        assert!(borsh::from_slice::<ValidatorSet>(&bytes).is_err());
+        assert!(ValidatorSet::try_new_members(members).is_err());
+    }
+
+    #[test]
+    fn decode_preserves_the_canonical_signer_order() {
+        let v = vs(2);
+        let mut members = v.members().to_vec();
+        members.reverse();
+        assert_eq!(ValidatorSet::try_new_members(members.clone()).unwrap(), v);
+        assert!(borsh::from_slice::<ValidatorSet>(&borsh::to_vec(&members).unwrap()).is_err());
+        members[0] = members[1].clone();
+        assert!(borsh::from_slice::<ValidatorSet>(&borsh::to_vec(&members).unwrap()).is_err());
+    }
+
+    #[test]
+    #[should_panic(expected = "validator set total stake")]
+    fn trusted_constructor_enforces_the_same_stake_limit() {
+        let _ = vs_staked(&[u64::MAX, 1]);
+    }
+
     #[test]
     fn quorum_no_overflow_at_wei_scale() {
         // Overflow regression: 10 validators each staking 1e18 wei → total = 1e19, which
