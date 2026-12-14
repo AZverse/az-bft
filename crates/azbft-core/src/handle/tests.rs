@@ -5466,6 +5466,7 @@ fn a_verified_qc_for_an_unknown_block_becomes_the_high_qc() {
     assert_eq!(core.round(), Round(6));
 }
 
+mod collection_window;
 mod fill;
 mod superset_qc;
 mod tail_fork;

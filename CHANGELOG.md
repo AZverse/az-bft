@@ -5,6 +5,27 @@ Semantic Versioning for source releases, including prerelease identifiers.
 
 ## [Unreleased]
 
+### Bounded message collection and execution-set staging (behaviour change)
+
+- Votes, timeouts and no-endorsements are collected only from
+  `collection_floor()` up: `COLLECTION_PAST_WINDOW` (2) rounds below the
+  current round, or `high_qc.round` if lower. Advancing the round drops
+  collected entries below the floor. Previously these maps were kept for the
+  whole epoch.
+- A vote more than `VOTE_FUTURE_WINDOW` (64) rounds above the current round
+  is not collected.
+- Per voter and round, the vote and one conflicting vote (the one reported as
+  equivocation) are collected. Further conflicting votes in that round are
+  dropped.
+- A timeout more than one round ahead is still accepted at any distance, so
+  the f+1 catch-up is unchanged. It is verified on arrival, and only the
+  highest such timeout per sender is kept.
+- `Event::RequestExecutionReconfig` stages a set only if it is non-empty and
+  passes `verify_vset_pops` (every key decodes with a valid proof of
+  possession and no BLS key repeats), the check voters already apply.
+  Otherwise nothing is staged and any earlier staged set is dropped, so a set
+  that cannot be certified is never proposed.
+
 ### Retry, checkpoint, stake-total and sync-segment invariants (behaviour change; additive API)
 
 - No-endorsement collection keeps one entry per signer, as votes do. A second,

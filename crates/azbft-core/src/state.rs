@@ -193,10 +193,14 @@ pub struct ConsensusCore {
     /// on every epoch roll (so this map resets), and `on_vote`'s `vote.epoch !=
     /// self.epoch` guard drops foreign-epoch votes before this map is touched —
     /// so a `(round, voter)` key can never conflate two epochs. Grows like the
-    /// sibling `votes`/`qc_formed` maps (unpruned within an epoch).
+    /// sibling `votes`/`qc_formed` maps: only rounds from
+    /// `collection_floor` up are kept (pruned as the round advances).
     /// The flag records whether that vote's signature has been verified; an
     /// unverified record is checked before it is ever used as evidence.
     pub(crate) voted: BTreeMap<(Round, NodeId), (Signed<Vote>, bool)>,
+    /// `(round, voter)` pairs whose equivocation this node has reported. A
+    /// reported voter's further conflicting votes in that round are dropped.
+    pub(crate) equivocated: std::collections::BTreeSet<(Round, NodeId)>,
     /// Operator authority carried unchanged across epoch transitions.
     /// A single-key set uses the raw signature encoding; a host can provide an
     /// M-of-N set with [`ConsensusCore::with_operator_set`].
@@ -339,6 +343,7 @@ impl ConsensusCore {
             timeouts: BTreeMap::new(),
             tc_formed: BTreeMap::new(),
             stale_answered: std::collections::BTreeSet::new(),
+            equivocated: std::collections::BTreeSet::new(),
             stuck_in_round: false,
             proposal_seen: Round(0),
             silent_counted: Round(0),

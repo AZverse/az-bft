@@ -105,6 +105,18 @@ pub(crate) enum RoundExit {
 /// (blockchain#181: the peers that lost their timeouts are one round behind).
 pub const STALE_ANSWER_WINDOW: u64 = 2;
 
+/// Rounds below the current one whose votes, timeouts and no-endorsements are
+/// still collected. Collection also reaches down to `high_qc.round`, which late
+/// votes for the superset parent QC need. Anything older can no longer raise
+/// `high_qc` or end a round this node is in, and is neither collected nor kept.
+pub const COLLECTION_PAST_WINDOW: u64 = 2;
+
+/// Votes are collected up to this many rounds above the current one, enough
+/// for votes that arrive ahead of the proposals a node is still catching up on.
+/// Each round holds at most two entries per voter (its vote and, once reported,
+/// one conflicting vote), so the window bounds what any sender can add.
+pub const VOTE_FUTURE_WINDOW: u64 = 64;
+
 impl ConsensusCore {
     /// Bootstrap into the current round: if leader, request a payload; always arm the
     /// round timer.
@@ -279,7 +291,17 @@ impl ConsensusCore {
             }
             Event::RequestExecutionReconfig(set) => {
                 if self.epoch_ending_round.is_none() && self.execution_reconfig_from().is_some() {
-                    self.pending_reconfig = Some(Reconfig {
+                    // Stage only a set every voter could adopt: the same set
+                    // checks `reconfig_admissible` runs at vote time (non-empty,
+                    // every member's key decodes with a valid proof of
+                    // possession, no BLS key twice). A set that fails them could
+                    // never be certified, and once staged it would ride into
+                    // every proposal this node makes. It replaces any earlier
+                    // staged set, so nothing the host no longer requests is
+                    // proposed.
+                    self.pending_reconfig = (!set.is_empty()
+                        && azbft_crypto::aggregator::verify_vset_pops(&set))
+                    .then(|| Reconfig {
                         next_set: set,
                         evidence: vec![],
                         operator_sig: None,
@@ -549,6 +571,7 @@ impl ConsensusCore {
             self.round = target;
             // Uncertified pending proposals are kept while their round is.
             self.tree.prune_uncertified_below(target);
+            self.prune_collections();
             self.stale_answered.clear();
             self.stuck_in_round = false;
             if exit == RoundExit::Certified {
@@ -556,6 +579,43 @@ impl ConsensusCore {
             }
             self.enter_round(target, out);
         }
+    }
+
+    /// The lowest round whose votes, timeouts and no-endorsements are still
+    /// collected and kept: [`COLLECTION_PAST_WINDOW`] below the current round,
+    /// or `high_qc.round` if that is lower.
+    pub(crate) fn collection_floor(&self) -> Round {
+        Round(
+            self.round
+                .0
+                .saturating_sub(COLLECTION_PAST_WINDOW)
+                .min(self.high_qc.round.0),
+        )
+    }
+
+    /// Drop collected votes, timeouts and no-endorsements below
+    /// [`collection_floor`](Self::collection_floor). Only the current
+    /// epoch's rounds are held (the core is rebuilt on every epoch roll), so
+    /// without this they would grow for the whole epoch.
+    fn prune_collections(&mut self) {
+        let floor = self.collection_floor();
+        self.votes.retain(|(r, _), _| *r >= floor);
+        self.voted.retain(|(r, _), _| *r >= floor);
+        self.equivocated.retain(|(r, _)| *r >= floor);
+        self.qc_formed.retain(|(r, _), _| *r >= floor);
+        self.timeouts.retain(|r, _| *r >= floor);
+        self.tc_formed.retain(|r, _| *r >= floor);
+        self.no_endorsements.retain(|(r, _), _| *r >= floor);
+    }
+
+    /// The far-future round (more than one above the current round) at which
+    /// `sender`'s timeout is held, if any. Each sender has at most one there.
+    fn far_timeout_round(&self, sender: &NodeId) -> Option<Round> {
+        let from = Round(self.round.0.saturating_add(2));
+        self.timeouts
+            .range(from..)
+            .find(|(_, entries)| entries.iter().any(|e| e.sig.signer == *sender))
+            .map(|(r, _)| *r)
     }
 
     /// On entering a round: if this node is its leader, propose (request a
@@ -953,6 +1013,13 @@ impl ConsensusCore {
         if vote.epoch != self.epoch {
             return out;
         }
+        // Collect only rounds that can still certify something here, so no
+        // sender can make this node hold votes for arbitrary rounds.
+        if vote.round < self.collection_floor()
+            || vote.round.0 > self.round.0.saturating_add(VOTE_FUTURE_WINDOW)
+        {
+            return out;
+        }
         if self.bls_key_of(&vote.voter).is_none() || BlsSignature::from_bytes(&sv.sig).is_none() {
             return out;
         }
@@ -962,7 +1029,12 @@ impl ConsensusCore {
         // precedes the `process_qc` commands in `out`.
         match self.voted.get(&(vote.round, vote.voter)).cloned() {
             Some((prev, prev_verified)) if prev.inner.block_id != vote.block_id => {
-                if !self.vote_sig_valid(&vote, &sv.sig) {
+                // One conflicting vote per voter and round is collected (and
+                // reported); a voter that already equivocated in this round adds
+                // nothing more, so it cannot add an entry for every block it names.
+                if self.equivocated.contains(&(vote.round, vote.voter))
+                    || !self.vote_sig_valid(&vote, &sv.sig)
+                {
                     return out;
                 }
                 if prev_verified || self.vote_sig_valid(&prev.inner, &prev.sig) {
@@ -970,6 +1042,7 @@ impl ConsensusCore {
                         prev,
                         sv.clone(),
                     )));
+                    self.equivocated.insert((vote.round, vote.voter));
                 } else {
                     self.voted
                         .insert((vote.round, vote.voter), (sv.clone(), true));
@@ -1290,8 +1363,32 @@ impl ConsensusCore {
         if !self.absorb_high_extend(&t.high_extend, &mut out)
             || !timeout_info_is_well_formed(&t.info)
             || self.tc_formed.contains_key(&round)
+            || round < self.collection_floor()
         {
             return out;
+        }
+        // A timeout more than one round ahead is how a lagging node catches up
+        // (the f+1 echo below), so it is kept at any distance, but only one per
+        // sender: its highest, individually verified so that a forged copy
+        // cannot take an honest sender's place. A sender cannot spread entries
+        // over arbitrary future rounds.
+        let far = round.0 > self.round.0.saturating_add(1);
+        if far {
+            if self
+                .far_timeout_round(&t.sender)
+                .is_some_and(|held| held >= round)
+                || !self.timeout_sig_valid(&t, &st.sig)
+            {
+                return out;
+            }
+            if let Some(held) = self.far_timeout_round(&t.sender) {
+                if let Some(entries) = self.timeouts.get_mut(&held) {
+                    entries.retain(|e| e.sig.signer != t.sender);
+                    if entries.is_empty() {
+                        self.timeouts.remove(&held);
+                    }
+                }
+            }
         }
 
         // A carried tip vote is the sender's vote for its tip in this round
@@ -1317,7 +1414,7 @@ impl ConsensusCore {
             sig: CollectedSig {
                 signer: t.sender,
                 sig: st.sig.clone(),
-                verified: false,
+                verified: far,
             },
             info: t.info,
             high_extend: t.high_extend.clone(),
