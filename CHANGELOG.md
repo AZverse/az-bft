@@ -5,6 +5,11 @@ Semantic Versioning for source releases, including prerelease identifiers.
 
 ## [Unreleased]
 
+### Dependencies
+
+- `ecdsa` 0.17.0 -> 0.17.1 in `Cargo.lock` (RUSTSEC-2026-0675, P-521 prehash
+  signing). AZBFT reaches `ecdsa` only through `k256` and does not use P-521.
+
 ### Bounded message collection and execution-set staging (behaviour change)
 
 - Votes, timeouts and no-endorsements are collected only from
