@@ -1,8 +1,9 @@
 name: Short gates
 
+# Started by hand only (Actions tab or `gh workflow run`): no push or pull-request
+# triggers while GitHub Actions CI is paused.
 on:
-  push:
-  pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read

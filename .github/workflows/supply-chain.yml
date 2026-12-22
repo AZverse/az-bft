@@ -1,11 +1,8 @@
 name: Supply chain
 
+# Started by hand only (Actions tab or `gh workflow run`): no schedule, pull-request or
+# push triggers while GitHub Actions CI is paused.
 on:
-  pull_request:
-  push:
-    branches: [main]
-  schedule:
-    - cron: '21 4 * * 2'
   workflow_dispatch:
 
 permissions:
