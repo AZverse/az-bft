@@ -160,6 +160,13 @@ pub struct ConsensusCore {
     /// This node has timed out its current round: it is stuck too, and only then
     /// answers a timeout for a round it has left (see `on_remote_timeout`).
     pub(crate) stuck_in_round: bool,
+    /// The highest future round whose timeouts this node echoed (in memory
+    /// only; see `on_remote_timeout`). An echo for a round this node had
+    /// already voted or timed out in before a restart does not move its vote
+    /// watermark, so this, not the watermark, keeps it to one echo per round:
+    /// two validators below that round never echo each other's echoes in a
+    /// loop.
+    pub(crate) timeout_relayed: Round,
     /// The highest round for which this node received its leader's proposal.
     pub(crate) proposal_seen: Round,
     /// The highest round whose expiry already counted its leader silent.
@@ -345,6 +352,7 @@ impl ConsensusCore {
             stale_answered: std::collections::BTreeSet::new(),
             equivocated: std::collections::BTreeSet::new(),
             stuck_in_round: false,
+            timeout_relayed: Round(0),
             proposal_seen: Round(0),
             silent_counted: Round(0),
             pending_reconfig: None,
