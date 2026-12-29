@@ -5,6 +5,18 @@ Semantic Versioning for source releases, including prerelease identifiers.
 
 ## [Unreleased]
 
+### Restarted validator rejoins a stuck round (liveness fix)
+
+- The f+1 timeout echo now also covers the round a restarted validator's
+  persisted vote watermark already holds (it voted or timed out there before
+  the crash). The round itself is not persisted, so the restart put the
+  validator back one round past its high QC; when the others were more than
+  `STALE_ANSWER_WINDOW` rounds ahead, neither side's timeouts could finish a
+  certificate, and a validator set that needed it (f = 0) stayed stuck in
+  that round. The echo carries no tip vote and moves no watermark, and each
+  round is echoed at most once (`timeout_relayed`), so two such validators
+  do not echo each other's echoes.
+
 ### Dependencies
 
 - `ecdsa` 0.17.0 -> 0.17.1 in `Cargo.lock` (RUSTSEC-2026-0675, P-521 prehash

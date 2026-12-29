@@ -1435,13 +1435,26 @@ impl ConsensusCore {
         // de-duplicated timeout stake exceeds the maximum Byzantine stake (f+1),
         // echo that round locally. Persist-before-broadcast is supplied by
         // `handle` because `mark_timeout` advances the vote watermark.
+        //
+        // The round may be the one this node's watermark already holds: it
+        // voted or timed out in it, then restarted. The round is not persisted,
+        // so the restart put this node back one round past its high QC, below
+        // the round the others are stuck in, and its own timeouts for that lower
+        // round reach no one who can use them. Its timeout for the round they
+        // are in is the one a certificate still needs (with f = 0, no round
+        // ends without it), and it promises nothing new: the watermark already
+        // excludes a vote in that round, so no tip vote rides along, and the
+        // reported rank is at least the persisted one. Refusing it left the
+        // validator set stuck in that round for good.
         let relay_threshold = self
             .vset
             .total_stake()
             .saturating_sub(self.vset.quorum())
             .saturating_add(1);
         let quorum = self.vset.quorum();
-        let relay_possible = round > self.round && round > self.safety.last_voted_round;
+        let relay_possible = round > self.round
+            && round >= self.safety.last_voted_round
+            && round > self.timeout_relayed;
         let collected = self.stake_of_entries(entries.iter().map(|e| &e.sig.signer));
         if collected >= quorum || (relay_possible && collected >= relay_threshold) {
             self.settle_timeouts(&mut entries);
@@ -1455,6 +1468,7 @@ impl ConsensusCore {
         if relay_possible && power >= relay_threshold {
             let tip_vote = self.tip_vote_for(round);
             self.safety.mark_timeout(round);
+            self.timeout_relayed = round;
             out.push(Command::Broadcast(ConsensusMessage::Timeout(
                 self.own_timeout(round, tip_vote),
             )));
