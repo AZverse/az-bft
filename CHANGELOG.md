@@ -5,6 +5,30 @@ Semantic Versioning for source releases, including prerelease identifiers.
 
 ## [Unreleased]
 
+### Hybrid BLS + ML-DSA-65 long-range certificates (AZ L1 PQ M6, additive)
+
+- New types (`azbft-types::hybrid`): `HybridQuorumCertV1` (the layout of the AZ
+  `algorithm-identifiers.md` §4.5), `HybridAppHashCertV1`, `HybridSignatureV1`,
+  `HybridAppHashVoteV1`, `HybridEpochVoteV1`, `HybridEpochChangeCertV1` (the
+  BLS `EpochChangeCert` plus a hybrid QC over its child block),
+  `AppHashCertificate` and `AppHashCertResponseV2`. No existing type, encoding
+  or hash changes.
+- `hybrid_required(set)`: every member carries an ML-DSA-65 (0x0102) key. For
+  such a set only hybrid certificates are valid: `verify_app_hash_cert_v1`
+  returns `HybridRequired`, `verify_epoch_change_cert` and the BLS-only
+  checkpoint-chain functions return false. For any other set nothing changes,
+  and hybrid certificates are refused (`NotRequired`).
+- `azbft-crypto::hybrid`: the message representative `M'`, the hybrid BLS DST
+  `AZ_HYBRID_V1_BLS_SIG_BLS12381G2_XMD:SHA-256_SSWU_RO_POP_`, verification of
+  single hybrid signatures and certificates (AND composition), aggregation, and
+  the `PqVerifier` trait: ML-DSA is supplied by the host (`NoPqVerifier`
+  refuses everything). `ml-dsa =0.1.3` is a dev-dependency only.
+- `azbft-core`: `verify_epoch_transition`, `verify_hybrid_epoch_change_cert`,
+  `verify_epoch_change_cert_classical` (a host's own fully verified records),
+  and `*_hybrid` variants of the checkpoint-chain functions taking the chain's
+  hybrid QCs.
+- Golden vectors: `fixtures/pq-m6/hybrid_certs_v1.json`.
+
 ### Restarted validator rejoins a stuck round (liveness fix)
 
 - The f+1 timeout echo now also covers the round a restarted validator's

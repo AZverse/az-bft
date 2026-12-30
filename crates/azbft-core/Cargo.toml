@@ -19,4 +19,6 @@ azbft-safety = { package = "azbft-safety", path = "../azbft-safety" }
 borsh.workspace = true
 
 [dev-dependencies]
+# Test-only ML-DSA-65 keys and verifier for hybrid certificates (PQ M6); the same pin as AZ's az-pq-sig.
+ml-dsa = { version = "=0.1.3", default-features = false, features = ["alloc", "rand_core", "zeroize"] }
 azbft-crypto = { package = "azbft-crypto", path = "../azbft-crypto", features = ["insecure-test-keys"] }

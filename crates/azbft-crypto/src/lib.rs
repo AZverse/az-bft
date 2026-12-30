@@ -4,6 +4,7 @@ pub mod aggregator;
 pub mod apphash;
 pub mod bls;
 pub mod domain;
+pub mod hybrid;
 pub mod keypair;
 #[doc(hidden)]
 pub mod perf;

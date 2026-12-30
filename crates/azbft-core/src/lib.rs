@@ -25,8 +25,11 @@ pub use pacemaker::*;
 pub use pending::FillOutcome;
 pub use reconfig::{
     apply_reconfiguration_jail, is_execution_reconfig, record_reconfiguration_evidence,
-    verify_checkpoint, verify_checkpoint_epoch_chain, verify_checkpoint_recovery_state,
-    verify_commit_cert, verify_epoch_change_cert, verify_two_chain_commit, ReconfigAuthority,
+    verify_checkpoint, verify_checkpoint_epoch_chain, verify_checkpoint_epoch_chain_hybrid,
+    verify_checkpoint_hybrid, verify_checkpoint_recovery_state,
+    verify_checkpoint_recovery_state_hybrid, verify_commit_cert, verify_epoch_change_cert,
+    verify_epoch_change_cert_classical, verify_epoch_transition, verify_hybrid_commit_qc,
+    verify_hybrid_epoch_change_cert, verify_two_chain_commit, ReconfigAuthority,
     VerifiedCheckpointEpochChain,
 };
 pub use state::*;
