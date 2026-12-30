@@ -24,9 +24,10 @@ Semantic Versioning for source releases, including prerelease identifiers.
   the `PqVerifier` trait: ML-DSA is supplied by the host (`NoPqVerifier`
   refuses everything). `ml-dsa =0.1.3` is a dev-dependency only.
 - `azbft-core`: `verify_epoch_transition`, `verify_hybrid_epoch_change_cert`,
-  `verify_epoch_change_cert_classical` (a host's own fully verified records),
-  and `*_hybrid` variants of the checkpoint-chain functions taking the chain's
-  hybrid QCs.
+  `verify_epoch_change_cert_classical` and
+  `verify_checkpoint_epoch_chain_classical` (a host's own fully verified
+  records), and `*_hybrid` variants of the checkpoint-chain functions taking
+  the chain's hybrid QCs.
 - Golden vectors: `fixtures/pq-m6/hybrid_certs_v1.json`.
 
 ### Restarted validator rejoins a stuck round (liveness fix)
