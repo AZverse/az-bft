@@ -6,9 +6,9 @@
 mod pq;
 
 use azbft_core::{
-    verify_checkpoint, verify_checkpoint_epoch_chain, verify_checkpoint_epoch_chain_hybrid,
-    verify_checkpoint_hybrid, verify_epoch_change_cert, verify_epoch_change_cert_classical,
-    verify_epoch_transition, verify_hybrid_epoch_change_cert,
+    verify_checkpoint, verify_checkpoint_epoch_chain, verify_checkpoint_epoch_chain_classical,
+    verify_checkpoint_epoch_chain_hybrid, verify_checkpoint_hybrid, verify_epoch_change_cert,
+    verify_epoch_change_cert_classical, verify_epoch_transition, verify_hybrid_epoch_change_cert,
 };
 use azbft_crypto::aggregator::aggregate;
 use azbft_crypto::domain::Domain;
@@ -423,4 +423,13 @@ fn checkpoint_chains_carry_exactly_one_hybrid_qc_per_hybrid_transition() {
         &tampered,
         &TestPqVerifier
     ));
+    // A node's own durable transitions are re-checked as BLS two-chains only, and still must
+    // be a valid chain.
+    let own = verify_checkpoint_epoch_chain_classical(&CHAIN, &c.genesis, 2, &c.eccs)
+        .expect("own durable chain verifies");
+    assert_eq!(own.validator_set(), &cp.validator_set);
+    let mut broken = c.eccs.clone();
+    broken[1].commit_qc.round = Round(broken[1].commit_qc.round.0 + 1);
+    assert!(verify_checkpoint_epoch_chain_classical(&CHAIN, &c.genesis, 2, &broken).is_none());
+    assert!(verify_checkpoint_epoch_chain_classical(&CHAIN, &c.genesis, 1, &c.eccs).is_none());
 }

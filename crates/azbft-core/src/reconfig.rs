@@ -140,6 +140,38 @@ pub fn verify_checkpoint_epoch_chain_hybrid(
     hybrid_qcs: &[HybridQuorumCertV1],
     pq: &dyn PqVerifier,
 ) -> Option<VerifiedCheckpointEpochChain> {
+    verify_epoch_chain(
+        chain,
+        genesis_vset,
+        epoch,
+        ecc_chain,
+        Some((hybrid_qcs, pq)),
+    )
+}
+
+/// [`verify_checkpoint_epoch_chain`] for a node's own durable transitions only:
+/// every transition is checked as a BLS two-chain
+/// ([`verify_epoch_change_cert_classical`]), whether or not its set requires
+/// hybrid certificates. Those records were verified in full (hybrid QC
+/// included) when they were first accepted, or committed by this node itself;
+/// a restart must not depend on a hybrid QC that may still be forming. Never
+/// use it for a chain received from a peer.
+pub fn verify_checkpoint_epoch_chain_classical(
+    chain: &Hash,
+    genesis_vset: &ValidatorSet,
+    epoch: u64,
+    ecc_chain: &[EpochChangeCert],
+) -> Option<VerifiedCheckpointEpochChain> {
+    verify_epoch_chain(chain, genesis_vset, epoch, ecc_chain, None)
+}
+
+fn verify_epoch_chain(
+    chain: &Hash,
+    genesis_vset: &ValidatorSet,
+    epoch: u64,
+    ecc_chain: &[EpochChangeCert],
+    hybrid: Option<(&[HybridQuorumCertV1], &dyn PqVerifier)>,
+) -> Option<VerifiedCheckpointEpochChain> {
     use azbft_crypto::aggregator::verify_vset_pops;
 
     if ecc_chain.len() as u64 != epoch || !verify_vset_pops(genesis_vset) {
@@ -147,14 +179,20 @@ pub fn verify_checkpoint_epoch_chain_hybrid(
     }
     let mut validator_set = genesis_vset.clone();
     let mut recovery_state = CheckpointRecoveryStateV1::default();
-    let mut hybrid = hybrid_qcs.iter();
+    let mut hybrid_qcs = hybrid.map(|(qcs, _)| qcs.iter());
     for (index, ecc) in ecc_chain.iter().enumerate() {
-        let hybrid_qc = if hybrid_required(&validator_set) {
-            Some(hybrid.next()?)
-        } else {
-            None
+        let verified = match (&mut hybrid_qcs, hybrid) {
+            (Some(qcs), Some((_, pq))) => {
+                let hybrid_qc = if hybrid_required(&validator_set) {
+                    Some(qcs.next()?)
+                } else {
+                    None
+                };
+                verify_epoch_transition(chain, ecc, hybrid_qc, &validator_set, index as u64, pq)
+            }
+            _ => verify_epoch_change_cert_classical(chain, ecc, &validator_set, index as u64),
         };
-        if !verify_epoch_transition(chain, ecc, hybrid_qc, &validator_set, index as u64, pq) {
+        if !verified {
             return None;
         }
         let reconfiguration = ecc.reconfig_block.reconfig.as_ref()?;
@@ -169,7 +207,7 @@ pub fn verify_checkpoint_epoch_chain_hybrid(
         record_reconfiguration_evidence(&mut recovery_state.consumed_evidence, reconfiguration);
         validator_set = reconfiguration.next_set.clone();
     }
-    if hybrid.next().is_some() {
+    if hybrid_qcs.is_some_and(|mut qcs| qcs.next().is_some()) {
         return None;
     }
     Some(VerifiedCheckpointEpochChain {
