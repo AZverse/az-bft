@@ -15,20 +15,138 @@ pub type BlsPubKeyBytes = Vec<u8>;
 /// from an untrusted source (reconfig next_set / sync / checkpoint).
 pub type BlsPopBytes = Vec<u8>;
 
-/// One validator-set member: a **dual-key** identity (BLS wire format).
+/// One post-quantum consensus public key of a member (AZ L1 `BindPqKeyV1`): its registry
+/// algorithm code and key bytes. This crate does not interpret either; the host checks the code
+/// and the length when it admits a set.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, BorshSerialize, BorshDeserialize)]
+pub struct PqPublicKey {
+    pub alg: u16,
+    pub pubkey: Vec<u8>,
+}
+
+/// Bit 31 of the `u32` length prefix of [`Member::pubkey`] marks a member that carries the
+/// present-only extension after `stake`. A secp key is 33 bytes, so no member without one ever
+/// sets it, and a decoder that predates the extension reads the length as more than 2 GiB and
+/// refuses the member.
+pub const MEMBER_EXTENSION_FLAG: u32 = 1 << 31;
+/// Version byte of the member extension: `u8 1 ‖ borsh(Vec<PqPublicKey>)`.
+pub const MEMBER_EXTENSION_V1: u8 = 1;
+
+/// One validator-set member: a **dual-key** identity (BLS wire format), optionally with
+/// post-quantum consensus keys.
 ///
 /// `node_id` stays secp-derived (`blake3(secp_pubkey)[..20]`) — unchanged from
 /// secp-compatible baseline. `bls_pubkey` (+ its `bls_pop`) is the additional BLS column used
 /// only for QC aggregation; it is empty on a secp-only network. The struct is
 /// borsh-serialized (it rides into `Block::id()` via `Reconfig.next_set`), so
 /// adding the BLS columns is part of the BLS wire format wire break.
-#[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
+///
+/// `pq_keys` is a present-only column: a member without PQ keys encodes exactly as the derived
+/// borsh of `(node_id, pubkey, bls_pubkey, bls_pop, stake)` always has, so a set, a
+/// `validator_set_hash` and a `Block::id()` without PQ keys are byte-identical to before. A
+/// member with keys sets [`MEMBER_EXTENSION_FLAG`] in its `pubkey` length prefix and appends
+/// `u8 1 ‖ borsh(pq_keys)` after `stake`; the keys are in strictly ascending `alg` order and none
+/// is empty. Only such a member's bytes change.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Member {
     pub node_id: NodeId,
     pub pubkey: PubKeyBytes, // secp SEC1
     pub bls_pubkey: BlsPubKeyBytes,
     pub bls_pop: BlsPopBytes,
     pub stake: Stake,
+    /// Post-quantum consensus keys, strictly ascending `alg`; empty for most members.
+    pub pq_keys: Vec<PqPublicKey>,
+}
+
+impl BorshSerialize for Member {
+    fn serialize<W: borsh::io::Write>(&self, writer: &mut W) -> borsh::io::Result<()> {
+        self.node_id.serialize(writer)?;
+        let len = u32::try_from(self.pubkey.len())
+            .ok()
+            .filter(|len| len & MEMBER_EXTENSION_FLAG == 0)
+            .ok_or_else(|| invalid("member secp key too long"))?;
+        if self.pq_keys.is_empty() {
+            len.serialize(writer)?;
+        } else {
+            check_pq_keys(&self.pq_keys)?;
+            (len | MEMBER_EXTENSION_FLAG).serialize(writer)?;
+        }
+        writer.write_all(&self.pubkey)?;
+        self.bls_pubkey.serialize(writer)?;
+        self.bls_pop.serialize(writer)?;
+        self.stake.serialize(writer)?;
+        if !self.pq_keys.is_empty() {
+            MEMBER_EXTENSION_V1.serialize(writer)?;
+            self.pq_keys.serialize(writer)?;
+        }
+        Ok(())
+    }
+}
+
+impl BorshDeserialize for Member {
+    fn deserialize_reader<R: borsh::io::Read>(reader: &mut R) -> borsh::io::Result<Self> {
+        use borsh::io::Read as _;
+        let node_id = NodeId::deserialize_reader(reader)?;
+        let prefix = u32::deserialize_reader(reader)?;
+        let extended = prefix & MEMBER_EXTENSION_FLAG != 0;
+        let len = (prefix & !MEMBER_EXTENSION_FLAG) as usize;
+        // The same bounded read a derived `Vec<u8>` does: a hostile length allocates nothing.
+        let mut pubkey = Vec::new();
+        (&mut *reader)
+            .take(len as u64)
+            .read_to_end(&mut pubkey)
+            .and_then(|read| {
+                if read == len {
+                    Ok(())
+                } else {
+                    Err(borsh::io::Error::new(
+                        borsh::io::ErrorKind::UnexpectedEof,
+                        "member secp key truncated",
+                    ))
+                }
+            })?;
+        let bls_pubkey = Vec::<u8>::deserialize_reader(reader)?;
+        let bls_pop = Vec::<u8>::deserialize_reader(reader)?;
+        let stake = Stake::deserialize_reader(reader)?;
+        let pq_keys = if extended {
+            if u8::deserialize_reader(reader)? != MEMBER_EXTENSION_V1 {
+                return Err(invalid("unknown member extension version"));
+            }
+            let keys = Vec::<PqPublicKey>::deserialize_reader(reader)?;
+            if keys.is_empty() {
+                return Err(invalid("an extended member carries at least one PQ key"));
+            }
+            check_pq_keys(&keys)?;
+            keys
+        } else {
+            Vec::new()
+        };
+        Ok(Self {
+            node_id,
+            pubkey,
+            bls_pubkey,
+            bls_pop,
+            stake,
+            pq_keys,
+        })
+    }
+}
+
+fn invalid(what: &'static str) -> borsh::io::Error {
+    borsh::io::Error::new(borsh::io::ErrorKind::InvalidData, what)
+}
+
+/// The canonical PQ column: strictly ascending `alg`, no empty key.
+fn check_pq_keys(keys: &[PqPublicKey]) -> borsh::io::Result<()> {
+    if keys.iter().any(|key| key.pubkey.is_empty()) {
+        return Err(invalid("a member PQ key is empty"));
+    }
+    if !keys.windows(2).all(|pair| pair[0].alg < pair[1].alg) {
+        return Err(invalid(
+            "member PQ keys must be in strictly ascending alg order",
+        ));
+    }
+    Ok(())
 }
 
 impl Member {
@@ -46,6 +164,7 @@ impl Member {
             bls_pubkey,
             bls_pop,
             stake,
+            pq_keys: Vec::new(),
         }
     }
     /// A secp-only member (no BLS column). For secp-default networks / tests
@@ -57,7 +176,23 @@ impl Member {
             bls_pubkey: Vec::new(),
             bls_pop: Vec::new(),
             stake,
+            pq_keys: Vec::new(),
         }
+    }
+    /// This member with `pq_keys` as its PQ column, sorted by `alg`. Fails on an empty key or two
+    /// keys of one `alg`, which no set may hold.
+    pub fn with_pq_keys(mut self, mut pq_keys: Vec<PqPublicKey>) -> borsh::io::Result<Self> {
+        pq_keys.sort();
+        check_pq_keys(&pq_keys)?;
+        self.pq_keys = pq_keys;
+        Ok(self)
+    }
+    /// The member's PQ key of `alg`, if it has one.
+    pub fn pq_key(&self, alg: u16) -> Option<&[u8]> {
+        self.pq_keys
+            .iter()
+            .find(|key| key.alg == alg)
+            .map(|key| key.pubkey.as_slice())
     }
 }
 
@@ -172,6 +307,18 @@ impl ValidatorSet {
             .find(|m| &m.node_id == id)
             .map(|m| m.bls_pubkey.as_slice())
             .filter(|b| !b.is_empty())
+    }
+    /// The member's post-quantum keys (empty when it has none, or when `id` is no member).
+    pub fn pq_keys_of(&self, id: &NodeId) -> &[PqPublicKey] {
+        self.members
+            .iter()
+            .find(|m| &m.node_id == id)
+            .map(|m| m.pq_keys.as_slice())
+            .unwrap_or(&[])
+    }
+    /// Whether any member carries a post-quantum key.
+    pub fn has_pq_keys(&self) -> bool {
+        self.members.iter().any(|m| !m.pq_keys.is_empty())
     }
     /// The member's BLS proof-of-possession bytes, or `None` if absent / empty.
     pub fn bls_pop_of(&self, id: &NodeId) -> Option<&[u8]> {
@@ -1041,5 +1188,227 @@ mod tests {
             (k + 1..200).count()
         );
         assert_eq!(run(LeaderSchedule::RoundRobinSkipAbsentParent), 0);
+    }
+
+    // ---- PQ column (present-only) ----------------------------------------------------------
+
+    /// The member as it was before the PQ column: the derived borsh of its five fields.
+    #[derive(BorshSerialize, BorshDeserialize, PartialEq, Debug)]
+    struct LegacyMember {
+        node_id: NodeId,
+        pubkey: Vec<u8>,
+        bls_pubkey: Vec<u8>,
+        bls_pop: Vec<u8>,
+        stake: Stake,
+    }
+
+    fn legacy(m: &Member) -> LegacyMember {
+        LegacyMember {
+            node_id: m.node_id,
+            pubkey: m.pubkey.clone(),
+            bls_pubkey: m.bls_pubkey.clone(),
+            bls_pop: m.bls_pop.clone(),
+            stake: m.stake,
+        }
+    }
+
+    fn dual(i: u8) -> Member {
+        Member::new(
+            NodeId([i; 20]),
+            vec![2; 33],
+            vec![0x80 | i; 48],
+            vec![0xa0 | i; 96],
+            10 + i as u64,
+        )
+    }
+
+    fn pq(alg: u16, byte: u8) -> PqPublicKey {
+        PqPublicKey {
+            alg,
+            pubkey: vec![byte; 1952],
+        }
+    }
+
+    #[test]
+    fn a_member_without_pq_keys_encodes_exactly_as_before() {
+        for m in [
+            dual(1),
+            Member::secp_only(NodeId([7; 20]), vec![3; 33], u64::MAX),
+            dual(0),
+        ] {
+            let bytes = borsh::to_vec(&m).unwrap();
+            assert_eq!(bytes, borsh::to_vec(&legacy(&m)).unwrap());
+            assert_eq!(borsh::from_slice::<Member>(&bytes).unwrap(), m);
+            assert_eq!(
+                borsh::from_slice::<LegacyMember>(&bytes).unwrap(),
+                legacy(&m)
+            );
+        }
+        // Pinned: a secp-only member and a set of it, as every release before the PQ column wrote them.
+        let m = Member::secp_only(NodeId([9; 20]), vec![1, 2, 3], 1);
+        assert_eq!(
+            hex(&borsh::to_vec(&m).unwrap()),
+            format!(
+                "{}03000000010203{}{}0100000000000000",
+                "09".repeat(20),
+                "00000000",
+                "00000000"
+            )
+        );
+        let set = ValidatorSet::new_members(vec![m.clone()]);
+        assert_eq!(
+            hex(&borsh::to_vec(&set).unwrap()),
+            format!("01000000{}", hex(&borsh::to_vec(&m).unwrap()))
+        );
+        assert!(!set.has_pq_keys());
+        assert_eq!(set.pq_keys_of(&NodeId([9; 20])), &[] as &[PqPublicKey]);
+    }
+
+    fn hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    #[test]
+    fn a_member_with_pq_keys_is_tagged_and_round_trips() {
+        let plain = dual(3);
+        let m = plain.clone().with_pq_keys(vec![pq(0x0102, 0x5a)]).unwrap();
+        let bytes = borsh::to_vec(&m).unwrap();
+        let old = borsh::to_vec(&plain).unwrap();
+        // The base fields keep their place; only the pubkey prefix's flag and the tail differ.
+        assert_eq!(&bytes[..20], &old[..20]);
+        assert_eq!(
+            &bytes[20..24],
+            &(33u32 | MEMBER_EXTENSION_FLAG).to_le_bytes()
+        );
+        assert_eq!(&bytes[24..old.len()], &old[24..]);
+        let tail = &bytes[old.len()..];
+        assert_eq!(tail[0], MEMBER_EXTENSION_V1);
+        assert_eq!(&tail[1..5], &1u32.to_le_bytes());
+        assert_eq!(&tail[5..7], &0x0102u16.to_le_bytes());
+        assert_eq!(&tail[7..11], &1952u32.to_le_bytes());
+        assert_eq!(tail.len(), 11 + 1952);
+        assert_eq!(borsh::from_slice::<Member>(&bytes).unwrap(), m);
+        assert_eq!(m.pq_key(0x0102), Some(&[0x5a; 1952][..]));
+        assert_eq!(m.pq_key(0x0101), None);
+        // A decoder that predates the column refuses such a member rather than misreading it.
+        assert!(borsh::from_slice::<LegacyMember>(&bytes).is_err());
+        // Sorted on the way in.
+        let two = plain
+            .clone()
+            .with_pq_keys(vec![pq(0x0102, 1), pq(0x0101, 2)])
+            .unwrap();
+        assert_eq!(
+            two.pq_keys.iter().map(|k| k.alg).collect::<Vec<_>>(),
+            vec![0x0101, 0x0102]
+        );
+        assert_eq!(
+            borsh::from_slice::<Member>(&borsh::to_vec(&two).unwrap()).unwrap(),
+            two
+        );
+        assert!(plain
+            .clone()
+            .with_pq_keys(vec![pq(0x0102, 1), pq(0x0102, 2)])
+            .is_err());
+        assert!(plain
+            .clone()
+            .with_pq_keys(vec![PqPublicKey {
+                alg: 0x0102,
+                pubkey: vec![]
+            }])
+            .is_err());
+        assert_eq!(plain.clone().with_pq_keys(vec![]).unwrap(), plain);
+    }
+
+    #[test]
+    fn a_non_canonical_extension_is_refused() {
+        let m = dual(4)
+            .with_pq_keys(vec![pq(0x0101, 1), pq(0x0102, 2)])
+            .unwrap();
+        let bytes = borsh::to_vec(&m).unwrap();
+        let base = borsh::to_vec(&dual(4)).unwrap().len();
+        let refused = |bytes: &[u8], why: &str| {
+            assert!(borsh::from_slice::<Member>(bytes).is_err(), "{why}");
+        };
+        let mut v = bytes.clone();
+        v[base] = 2;
+        refused(&v, "unknown extension version");
+        let mut v = borsh::to_vec(&dual(4)).unwrap();
+        v[23] |= 0x80;
+        v.push(MEMBER_EXTENSION_V1);
+        v.extend_from_slice(&0u32.to_le_bytes());
+        refused(&v, "flag with no key");
+        let mut v = borsh::to_vec(&dual(4)).unwrap();
+        v[23] |= 0x80;
+        refused(&v, "flag with no extension");
+        let mut swapped = borsh::to_vec(&dual(4)).unwrap();
+        swapped[23] |= 0x80;
+        swapped.push(MEMBER_EXTENSION_V1);
+        swapped.extend_from_slice(&borsh::to_vec(&vec![pq(0x0102, 2), pq(0x0101, 1)]).unwrap());
+        refused(&swapped, "descending alg");
+        let mut empty = borsh::to_vec(&dual(4)).unwrap();
+        empty[23] |= 0x80;
+        empty.push(MEMBER_EXTENSION_V1);
+        empty.extend_from_slice(
+            &borsh::to_vec(&vec![PqPublicKey {
+                alg: 0x0102,
+                pubkey: vec![],
+            }])
+            .unwrap(),
+        );
+        refused(&empty, "empty key");
+        refused(&bytes[..bytes.len() - 1], "truncated key");
+        let mut longer = bytes.clone();
+        longer.push(0);
+        assert!(
+            borsh::from_slice::<Member>(&longer).is_err(),
+            "trailing byte"
+        );
+        // A writer cannot produce a non-canonical column either.
+        let mut bad = dual(4);
+        bad.pq_keys = vec![pq(0x0102, 2), pq(0x0101, 1)];
+        assert!(borsh::to_vec(&bad).is_err());
+    }
+
+    #[test]
+    fn the_set_hash_changes_only_with_a_pq_key_and_set_operations_keep_the_column() {
+        let plain = ValidatorSet::new_members((1..=4).map(dual).collect());
+        let keyed_members: Vec<Member> = (1..=4)
+            .map(|i| {
+                if i == 2 {
+                    dual(i).with_pq_keys(vec![pq(0x0102, 7)]).unwrap()
+                } else {
+                    dual(i)
+                }
+            })
+            .collect();
+        let keyed = ValidatorSet::new_members(keyed_members.clone());
+        assert!(keyed.has_pq_keys());
+        assert_eq!(keyed.pq_keys_of(&NodeId([2; 20])), &[pq(0x0102, 7)]);
+        assert_eq!(keyed.pq_keys_of(&NodeId([1; 20])), &[] as &[PqPublicKey]);
+        // Only member 2's bytes change.
+        let a = borsh::to_vec(&plain).unwrap();
+        let b = borsh::to_vec(&keyed).unwrap();
+        let member_len = borsh::to_vec(&dual(1)).unwrap().len();
+        assert_eq!(&a[..4 + member_len], &b[..4 + member_len]);
+        assert_eq!(
+            &a[a.len() - 2 * member_len..],
+            &b[b.len() - 2 * member_len..]
+        );
+        assert_ne!(
+            crate::apphash::validator_set_hash(&plain),
+            crate::apphash::validator_set_hash(&keyed)
+        );
+        assert_eq!(borsh::from_slice::<ValidatorSet>(&b).unwrap(), keyed);
+        // Removing or slashing another member keeps the column; re-keying changes the hash.
+        let without = keyed.without(&NodeId([1; 20]));
+        assert_eq!(without.pq_keys_of(&NodeId([2; 20])), &[pq(0x0102, 7)]);
+        let slashed = keyed.with_slashed_stake(&NodeId([2; 20]), 100);
+        assert_eq!(slashed.pq_keys_of(&NodeId([2; 20])), &[pq(0x0102, 7)]);
+        let mut rekeyed = keyed_members;
+        rekeyed[1] = dual(2).with_pq_keys(vec![pq(0x0102, 8)]).unwrap();
+        assert_ne!(
+            crate::apphash::validator_set_hash(&keyed),
+            crate::apphash::validator_set_hash(&ValidatorSet::new_members(rekeyed))
+        );
     }
 }
