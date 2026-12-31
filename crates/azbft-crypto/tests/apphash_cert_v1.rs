@@ -55,6 +55,7 @@ const SCOPE: AppHashCertScope = AppHashCertScope {
     chain_id: 1337,
     genesis_hash: Hash([0x5e; 32]),
     epoch: 7,
+    checkpoint_interval: 2_000,
 };
 
 fn votes(
@@ -203,6 +204,7 @@ fn apphash_certificate_v1_rejects_another_chain_genesis_or_epoch() {
         chain_id,
         genesis_hash,
         epoch,
+        checkpoint_interval: 2_000,
     };
     assert!(matches!(
         verify_app_hash_cert_v1(&cert, &scope(1338, SCOPE.genesis_hash, 7), &vset),

@@ -6,9 +6,11 @@
 
 use azbft_crypto::aggregator::verify_agg;
 use azbft_crypto::domain::Domain;
+use azbft_crypto::hybrid::{verify_hybrid_qc, NoPqVerifier, PqVerifier};
 use azbft_types::{
-    Block, ChainAnchorV2, Checkpoint, CheckpointRecoveryStateV1, CommitCert, EpochChangeCert, Hash,
-    NodeId, QuorumCert, Reconfig, ValidatorSet,
+    hybrid_required, Block, ChainAnchorV2, Checkpoint, CheckpointRecoveryStateV1, CommitCert,
+    EpochChangeCert, Hash, HybridEpochChangeCertV1, HybridQuorumCertV1, NodeId, QuorumCert,
+    Reconfig, ValidatorSet,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -112,11 +114,63 @@ impl VerifiedCheckpointEpochChain {
 /// Authenticate all transitions from genesis into `epoch` and project the
 /// state they committed. The active set is the signer set for an in-epoch
 /// anchor. An epoch-boundary checkpoint uses the terminal transition signers.
+///
+/// BLS-only: a transition whose signing set requires hybrid certificates fails
+/// here. Use [`verify_checkpoint_epoch_chain_hybrid`] for such chains.
 pub fn verify_checkpoint_epoch_chain(
     chain: &Hash,
     genesis_vset: &ValidatorSet,
     epoch: u64,
     ecc_chain: &[EpochChangeCert],
+) -> Option<VerifiedCheckpointEpochChain> {
+    verify_checkpoint_epoch_chain_hybrid(chain, genesis_vset, epoch, ecc_chain, &[], &NoPqVerifier)
+}
+
+/// [`verify_checkpoint_epoch_chain`] for a chain whose transitions may require
+/// hybrid certificates. `hybrid_qcs` holds, in ascending epoch order, exactly
+/// one hybrid QC for each transition whose signing set requires hybrid
+/// ([`hybrid_required`]) and none for any other; the QC certifies that
+/// transition's child block (see [`verify_epoch_transition`]). A missing,
+/// extra, misplaced or invalid hybrid QC fails the whole chain.
+pub fn verify_checkpoint_epoch_chain_hybrid(
+    chain: &Hash,
+    genesis_vset: &ValidatorSet,
+    epoch: u64,
+    ecc_chain: &[EpochChangeCert],
+    hybrid_qcs: &[HybridQuorumCertV1],
+    pq: &dyn PqVerifier,
+) -> Option<VerifiedCheckpointEpochChain> {
+    verify_epoch_chain(
+        chain,
+        genesis_vset,
+        epoch,
+        ecc_chain,
+        Some((hybrid_qcs, pq)),
+    )
+}
+
+/// [`verify_checkpoint_epoch_chain`] for a node's own durable transitions only:
+/// every transition is checked as a BLS two-chain
+/// ([`verify_epoch_change_cert_classical`]), whether or not its set requires
+/// hybrid certificates. Those records were verified in full (hybrid QC
+/// included) when they were first accepted, or committed by this node itself;
+/// a restart must not depend on a hybrid QC that may still be forming. Never
+/// use it for a chain received from a peer.
+pub fn verify_checkpoint_epoch_chain_classical(
+    chain: &Hash,
+    genesis_vset: &ValidatorSet,
+    epoch: u64,
+    ecc_chain: &[EpochChangeCert],
+) -> Option<VerifiedCheckpointEpochChain> {
+    verify_epoch_chain(chain, genesis_vset, epoch, ecc_chain, None)
+}
+
+fn verify_epoch_chain(
+    chain: &Hash,
+    genesis_vset: &ValidatorSet,
+    epoch: u64,
+    ecc_chain: &[EpochChangeCert],
+    hybrid: Option<(&[HybridQuorumCertV1], &dyn PqVerifier)>,
 ) -> Option<VerifiedCheckpointEpochChain> {
     use azbft_crypto::aggregator::verify_vset_pops;
 
@@ -125,8 +179,20 @@ pub fn verify_checkpoint_epoch_chain(
     }
     let mut validator_set = genesis_vset.clone();
     let mut recovery_state = CheckpointRecoveryStateV1::default();
+    let mut hybrid_qcs = hybrid.map(|(qcs, _)| qcs.iter());
     for (index, ecc) in ecc_chain.iter().enumerate() {
-        if !verify_epoch_change_cert(chain, ecc, &validator_set, index as u64) {
+        let verified = match (&mut hybrid_qcs, hybrid) {
+            (Some(qcs), Some((_, pq))) => {
+                let hybrid_qc = if hybrid_required(&validator_set) {
+                    Some(qcs.next()?)
+                } else {
+                    None
+                };
+                verify_epoch_transition(chain, ecc, hybrid_qc, &validator_set, index as u64, pq)
+            }
+            _ => verify_epoch_change_cert_classical(chain, ecc, &validator_set, index as u64),
+        };
+        if !verified {
             return None;
         }
         let reconfiguration = ecc.reconfig_block.reconfig.as_ref()?;
@@ -141,6 +207,9 @@ pub fn verify_checkpoint_epoch_chain(
         record_reconfiguration_evidence(&mut recovery_state.consumed_evidence, reconfiguration);
         validator_set = reconfiguration.next_set.clone();
     }
+    if hybrid_qcs.is_some_and(|mut qcs| qcs.next().is_some()) {
+        return None;
+    }
     Some(VerifiedCheckpointEpochChain {
         validator_set,
         recovery_state,
@@ -149,18 +218,39 @@ pub fn verify_checkpoint_epoch_chain(
 
 /// Verifies a boundary checkpoint and returns the state from the authenticated
 /// epoch-change chain. An epoch-zero proof must precede the first handoff.
+/// BLS-only, see [`verify_checkpoint_epoch_chain`].
 pub fn verify_checkpoint_recovery_state(
     chain: &Hash,
     cp: &Checkpoint,
     genesis_vset: &ValidatorSet,
     ecc_chain: &[EpochChangeCert],
 ) -> Option<CheckpointRecoveryStateV1> {
+    verify_checkpoint_recovery_state_hybrid(chain, cp, genesis_vset, ecc_chain, &[], &NoPqVerifier)
+}
+
+/// [`verify_checkpoint_recovery_state`] with the hybrid QCs of the chain, see
+/// [`verify_checkpoint_epoch_chain_hybrid`].
+pub fn verify_checkpoint_recovery_state_hybrid(
+    chain: &Hash,
+    cp: &Checkpoint,
+    genesis_vset: &ValidatorSet,
+    ecc_chain: &[EpochChangeCert],
+    hybrid_qcs: &[HybridQuorumCertV1],
+    pq: &dyn PqVerifier,
+) -> Option<CheckpointRecoveryStateV1> {
     let certified_anchor = ChainAnchorV2::from_block(&cp.commit_cert.block);
     if cp.chain_anchor != certified_anchor || cp.height != certified_anchor.height {
         return None;
     }
 
-    let verified = verify_checkpoint_epoch_chain(chain, genesis_vset, cp.epoch, ecc_chain)?;
+    let verified = verify_checkpoint_epoch_chain_hybrid(
+        chain,
+        genesis_vset,
+        cp.epoch,
+        ecc_chain,
+        hybrid_qcs,
+        pq,
+    )?;
     if verified.validator_set != cp.validator_set {
         return None;
     }
@@ -191,6 +281,19 @@ pub fn verify_checkpoint(
     ecc_chain: &[EpochChangeCert],
 ) -> bool {
     verify_checkpoint_recovery_state(chain, cp, genesis_vset, ecc_chain).is_some()
+}
+
+/// [`verify_checkpoint`] with the hybrid QCs of the chain.
+pub fn verify_checkpoint_hybrid(
+    chain: &Hash,
+    cp: &Checkpoint,
+    genesis_vset: &ValidatorSet,
+    ecc_chain: &[EpochChangeCert],
+    hybrid_qcs: &[HybridQuorumCertV1],
+    pq: &dyn PqVerifier,
+) -> bool {
+    verify_checkpoint_recovery_state_hybrid(chain, cp, genesis_vset, ecc_chain, hybrid_qcs, pq)
+        .is_some()
 }
 
 /// Who authorizes a change of the validator set.
@@ -245,8 +348,26 @@ pub fn is_execution_reconfig(rc: &Reconfig) -> bool {
         && !rc.next_set.is_empty()
 }
 
-/// Verifies a two-chain epoch-change certificate for `expected_epoch`.
+/// Verifies a BLS-only two-chain epoch-change certificate for `expected_epoch`.
+///
+/// A set that requires hybrid certificates ([`hybrid_required`]) has no valid
+/// BLS-only epoch-change certificate: this returns `false` for it (no
+/// downgrade). Use [`verify_hybrid_epoch_change_cert`] or
+/// [`verify_epoch_transition`] there.
 pub fn verify_epoch_change_cert(
+    chain: &Hash,
+    ecc: &EpochChangeCert,
+    vset: &ValidatorSet,
+    expected_epoch: u64,
+) -> bool {
+    !hybrid_required(vset) && verify_epoch_change_cert_classical(chain, ecc, vset, expected_epoch)
+}
+
+/// The BLS two-chain checks of an epoch-change certificate, whatever the set
+/// requires. Only for a host's own durable records that it fully verified
+/// (hybrid part included) before writing them; anything received from a peer
+/// goes through [`verify_epoch_transition`].
+pub fn verify_epoch_change_cert_classical(
     chain: &Hash,
     ecc: &EpochChangeCert,
     vset: &ValidatorSet,
@@ -261,6 +382,61 @@ pub fn verify_epoch_change_cert(
     ) && ecc.reconfig_block.reconfig.is_some()
         && ecc.reconfig_block.epoch == ecc.child_block.epoch
         && ecc.reconfig_block.epoch == expected_epoch
+}
+
+/// Verifies the hybrid QC of an epoch change: it names `ecc.child_block` (id and
+/// round) and verifies against `vset`, the set of `ecc`'s epoch.
+pub fn verify_hybrid_commit_qc(
+    chain: &Hash,
+    ecc: &EpochChangeCert,
+    hybrid_qc: &HybridQuorumCertV1,
+    vset: &ValidatorSet,
+    pq: &dyn PqVerifier,
+) -> bool {
+    hybrid_qc.block_id == ecc.child_block.id()
+        && hybrid_qc.round == ecc.child_block.round
+        && verify_hybrid_qc(chain, ecc.child_block.epoch, hybrid_qc, vset, pq).is_ok()
+}
+
+/// Verifies a hybrid epoch-change certificate for `expected_epoch`: the BLS
+/// two-chain proof and the hybrid QC over its child block. Valid only for a set
+/// that requires hybrid certificates.
+pub fn verify_hybrid_epoch_change_cert(
+    chain: &Hash,
+    cert: &HybridEpochChangeCertV1,
+    vset: &ValidatorSet,
+    expected_epoch: u64,
+    pq: &dyn PqVerifier,
+) -> bool {
+    verify_epoch_transition(
+        chain,
+        &cert.ecc,
+        Some(&cert.hybrid_qc),
+        vset,
+        expected_epoch,
+        pq,
+    )
+}
+
+/// Verifies one epoch transition in whichever form `vset` requires: a set that
+/// requires hybrid certificates needs `hybrid_qc` (see
+/// [`verify_hybrid_commit_qc`]); any other set needs none.
+pub fn verify_epoch_transition(
+    chain: &Hash,
+    ecc: &EpochChangeCert,
+    hybrid_qc: Option<&HybridQuorumCertV1>,
+    vset: &ValidatorSet,
+    expected_epoch: u64,
+    pq: &dyn PqVerifier,
+) -> bool {
+    match (hybrid_required(vset), hybrid_qc) {
+        (false, None) => verify_epoch_change_cert_classical(chain, ecc, vset, expected_epoch),
+        (true, Some(hybrid_qc)) => {
+            verify_epoch_change_cert_classical(chain, ecc, vset, expected_epoch)
+                && verify_hybrid_commit_qc(chain, ecc, hybrid_qc, vset, pq)
+        }
+        _ => false,
+    }
 }
 
 #[cfg(test)]

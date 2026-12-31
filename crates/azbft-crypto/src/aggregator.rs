@@ -30,7 +30,7 @@ use azbft_types::{
     ValidatorSet, BLS_SIGNATURE_BYTES,
 };
 
-#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+#[derive(Clone, Debug, thiserror::Error, PartialEq, Eq)]
 pub enum AggError {
     #[error("below quorum: {got} < {need}")]
     BelowQuorum { got: u64, need: u64 },
@@ -131,7 +131,7 @@ pub fn extend_aggregate(
 }
 
 /// Public keys and total stake of the members a bitmap names.
-fn signer_keys(
+pub(crate) fn signer_keys(
     signers: &SignerBitmap,
     vset: &ValidatorSet,
 ) -> Result<(Vec<BlsPublicKey>, u64), AggError> {

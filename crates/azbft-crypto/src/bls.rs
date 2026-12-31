@@ -39,6 +39,11 @@ const DST: &[u8] = b"BLS_SIG_BLS12381G2_XMD:SHA-256_SSWU_RO_POP_";
 /// message signature, per the BLS PoP scheme.
 const DST_POP: &[u8] = b"BLS_POP_BLS12381G2_XMD:SHA-256_SSWU_RO_POP_";
 
+/// DST of the BLS component of a hybrid signature (`algorithm-identifiers.md` §6.2). It differs
+/// from the consensus DST, so a hybrid component never verifies as a v0 signature and a v0 signature never
+/// passes as a hybrid component. Proofs of possession are unchanged (key-level, the PoP DST).
+pub const HYBRID_DST: &[u8] = b"AZ_HYBRID_V1_BLS_SIG_BLS12381G2_XMD:SHA-256_SSWU_RO_POP_";
+
 /// A BLS secret key constructed from validated scalar bytes or input keying material.
 #[derive(Clone)]
 pub struct BlsSecretKey(SecretKey);
@@ -106,6 +111,12 @@ impl BlsSecretKey {
     pub fn sign(&self, d: Domain, msg: &[u8]) -> BlsSignature {
         let sig = self.0.sign(&digest(d, msg), DST, &[]);
         BlsSignature(sig)
+    }
+
+    /// Sign the BLS component of a hybrid signature: `digest(d, m_prime)` under [`HYBRID_DST`].
+    /// `m_prime` is the 48-byte hybrid message representative (`crate::hybrid::hybrid_message`).
+    pub fn sign_hybrid(&self, d: Domain, m_prime: &[u8]) -> BlsSignature {
+        BlsSignature(self.0.sign(&digest(d, m_prime), HYBRID_DST, &[]))
     }
 
     /// Produce a proof-of-possession: a signature over this key's own public
@@ -180,6 +191,31 @@ pub fn bls_verify(d: Domain, msg: &[u8], sig: &BlsSignature, pk: &BlsPublicKey) 
     ) == BLST_ERROR::BLST_SUCCESS;
     crate::perf::record_single_vote_verify(started);
     valid
+}
+
+/// Verify the BLS component of one hybrid signature: `digest(d, m_prime)` under [`HYBRID_DST`].
+pub fn bls_verify_hybrid(d: Domain, m_prime: &[u8], sig: &BlsSignature, pk: &BlsPublicKey) -> bool {
+    sig.0
+        .verify(true, &digest(d, m_prime), HYBRID_DST, &[], &pk.0, true)
+        == BLST_ERROR::BLST_SUCCESS
+}
+
+/// [`fast_aggregate_verify`] of hybrid BLS components: one aggregate over `digest(d, m_prime)`
+/// under [`HYBRID_DST`]. Same proof-of-possession soundness caveat. `false` on an empty key list.
+pub fn fast_aggregate_verify_hybrid(
+    d: Domain,
+    m_prime: &[u8],
+    agg_sig: &BlsSignature,
+    pks: &[BlsPublicKey],
+) -> bool {
+    if pks.is_empty() {
+        return false;
+    }
+    let refs: Vec<&PublicKey> = pks.iter().map(|p| &p.0).collect();
+    agg_sig
+        .0
+        .fast_aggregate_verify(true, &digest(d, m_prime), HYBRID_DST, &refs)
+        == BLST_ERROR::BLST_SUCCESS
 }
 
 /// Aggregate public keys: `Σ pk`. Returns `None` if the input is empty or any

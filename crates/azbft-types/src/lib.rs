@@ -7,6 +7,7 @@ pub mod checkpoint;
 pub mod codec;
 pub mod consensus_message;
 pub mod evidence;
+pub mod hybrid;
 pub mod ids;
 pub mod leader_schedule;
 pub mod reconfig;
@@ -30,6 +31,14 @@ pub use cert::{
 pub use checkpoint::{Checkpoint, CheckpointRecoveryStateV1};
 pub use consensus_message::{ConsensusMessage, Signed};
 pub use evidence::{EquivocationProof, TipEquivocation};
+pub use hybrid::{
+    app_hash_cert_requires_hybrid, hybrid_required, is_app_hash_checkpoint, AppHashCertResponseV2,
+    AppHashCertResponseV2Error, AppHashCertificate, HybridAppHashCertV1, HybridAppHashVoteV1,
+    HybridEpochChangeCertV1, HybridEpochVoteV1, HybridQuorumCertV1, HybridSignatureV1,
+    MlDsa65Signature, APP_HASH_CERT_RESPONSE_V2_MAX_BYTES, HYBRID_CERT_VERSION_V1,
+    HYBRID_COMBO_BLS_ML_DSA_65, HYBRID_MESSAGE_BYTES, HYBRID_MESSAGE_PREFIX, HYBRID_PQ_CONTEXT,
+    ML_DSA_65_PUBLIC_KEY_BYTES, ML_DSA_65_SIGNATURE_BYTES, PQ_ALG_ML_DSA_65,
+};
 pub use ids::*;
 pub use leader_schedule::LeaderSchedule;
 pub use reconfig::{
