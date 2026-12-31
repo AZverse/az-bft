@@ -14,10 +14,17 @@ Semantic Versioning for source releases, including prerelease identifiers.
   `AppHashCertificate` and `AppHashCertResponseV2`. No existing type, encoding
   or hash changes.
 - `hybrid_required(set)`: every member carries an ML-DSA-65 (0x0102) key. For
-  such a set only hybrid certificates are valid: `verify_app_hash_cert_v1`
-  returns `HybridRequired`, `verify_epoch_change_cert` and the BLS-only
-  checkpoint-chain functions return false. For any other set nothing changes,
-  and hybrid certificates are refused (`NotRequired`).
+  such a set only hybrid epoch-change certificates are valid:
+  `verify_epoch_change_cert` and the BLS-only checkpoint-chain functions
+  return false. For any other set nothing changes, and hybrid certificates are
+  refused (`NotRequired`).
+- AppHash certificates are hybrid only at AppHash checkpoint heights:
+  `is_app_hash_checkpoint(height, interval)` (a positive multiple of the
+  chain's `app_hash_interval`) and `app_hash_cert_requires_hybrid(set, height,
+  interval)`. `AppHashCertScope` gains `checkpoint_interval`. At a checkpoint
+  height of a hybrid set `verify_app_hash_cert_v1` returns `HybridRequired`;
+  at any other height the BLS-only form is the valid one and a hybrid
+  certificate returns `HybridNotExpected`.
 - `azbft-crypto::hybrid`: the message representative `M'`, the hybrid BLS DST
   `AZ_HYBRID_V1_BLS_SIG_BLS12381G2_XMD:SHA-256_SSWU_RO_POP_`, verification of
   single hybrid signatures and certificates (AND composition), aggregation, and

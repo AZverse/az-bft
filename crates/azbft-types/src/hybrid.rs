@@ -17,9 +17,10 @@
 //! `AZ-HYBRID-V1`. The crypto crate builds and checks them.
 //!
 //! Activation is a property of a validator set: [`hybrid_required`] holds once every member
-//! carries a role-3 ML-DSA-65 key. For such a set only hybrid certificates are valid (no
-//! downgrade); for any other set only v0 certificates are. A set without PQ keys therefore
-//! certifies exactly as before.
+//! carries a role-3 ML-DSA-65 key. For such a set the epoch-change certificate is hybrid only (no
+//! downgrade). AppHash certificates are hybrid only at AppHash checkpoint heights
+//! ([`app_hash_cert_requires_hybrid`]): every other height keeps the v0 form, so the per-block
+//! certificate stays small. A set without PQ keys certifies exactly as before.
 
 use crate::apphash::{AppHashCertV1, AppHashStatementV1};
 use crate::cert::{BlsAgg, SignerBitmap, BLS_SIGNATURE_BYTES};
@@ -60,6 +61,24 @@ pub fn hybrid_required(vset: &ValidatorSet) -> bool {
             .all(|member| member.pq_key(PQ_ALG_ML_DSA_65).is_some())
 }
 
+/// Whether `height` is an AppHash checkpoint height: a positive multiple of the chain's AppHash
+/// checkpoint interval (`[network].app_hash_interval`, the heights snapshots and state sync
+/// anchor to). An interval of zero has no checkpoints.
+pub fn is_app_hash_checkpoint(height: u64, checkpoint_interval: u64) -> bool {
+    checkpoint_interval > 0 && height > 0 && height.is_multiple_of(checkpoint_interval)
+}
+
+/// Whether the AppHash certificate of `vset` at `height` must be hybrid: the set requires hybrid
+/// certificates and `height` is a checkpoint height. Exactly one form is valid at every height:
+/// hybrid where this holds (no downgrade), v0 everywhere else.
+pub fn app_hash_cert_requires_hybrid(
+    vset: &ValidatorSet,
+    height: u64,
+    checkpoint_interval: u64,
+) -> bool {
+    hybrid_required(vset) && is_app_hash_checkpoint(height, checkpoint_interval)
+}
+
 /// A quorum certificate whose every signer signed under both schemes (§4.5).
 ///
 /// Valid only if `cert_version` is 1, `combo` is 0x0202, the set requires hybrid, `pq_signers`
@@ -81,7 +100,7 @@ pub struct HybridQuorumCertV1 {
 
 /// The hybrid AppHash certificate: [`AppHashCertV1`]'s statement, signed under both schemes. The
 /// signed message is `statement.id()` under the app-hash domain. The same validity rules as
-/// [`HybridQuorumCertV1`].
+/// [`HybridQuorumCertV1`], and valid only at a checkpoint height ([`app_hash_cert_requires_hybrid`]).
 #[derive(Clone, Debug, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
 pub struct HybridAppHashCertV1 {
     pub cert_version: u8,
